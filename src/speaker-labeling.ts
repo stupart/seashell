@@ -124,6 +124,61 @@ export function anonymousSpeakerLabel(speaker: Speaker): boolean {
   return label === speaker.id || /^(?:SPEAKER|REMOTE)[_ ]\d+$|^Remote speaker \d+$|^(?:LOCAL|UNKNOWN|Unknown remote speaker)$/i.test(label);
 }
 
+/** Remote speech diarization could not give to a voice, and the stray voices folded into it. */
+export const UNKNOWN_REMOTE_SPEAKER = 'REMOTE_UNKNOWN';
+/**
+ * A separated remote voice heard for less than this, in at most
+ * STRAY_VOICE_LINES lines, is a stray: a few words split off someone's voice,
+ * a cough, a burst of echo. Across 17 recorded calls with 50 remote voices,
+ * two were this small, single lines of 0.5 s and 1.5 s; the next smallest, a
+ * line of 4 s, stays a voice.
+ */
+export const STRAY_VOICE_SECONDS = 3;
+export const STRAY_VOICE_LINES = 2;
+
+export interface NumberedRemoteSpeakers {
+  /** The transcript with each stray voice's lines given to the unknown remote speaker. */
+  transcript: TranscriptSegment[];
+  /** Every remote speaker left, in the order they first speak. */
+  speakers: Speaker[];
+  /** The stray voices folded away; nothing in the transcript is theirs any more. */
+  folded: Set<string>;
+}
+
+/**
+ * Number a new meeting's separated remote voices "Remote speaker 1, 2, 3…" in
+ * the order they first speak. The unknown remote speaker is not a voice and
+ * takes no number: counting it is how a call came to show speakers 1, 3 and 4.
+ * A stray voice beside a real one keeps its words and loses only who said
+ * them, to the unknown remote speaker; a call's only voices are never strays.
+ *
+ * Only labels are new. IDs stay diarization's (REMOTE_SPEAKER_00…), so the
+ * voices saved for voiceprints and the names Meet gave by voice, both keyed by
+ * ID, still line up. Run it when a meeting is first transcribed, never on a
+ * saved one: labels are part of a meeting's evidence (meeting-evidence.ts), so
+ * renumbering one would read as an edit.
+ */
+export function numberRemoteSpeakers(transcript: readonly TranscriptSegment[]): NumberedRemoteSpeakers {
+  const voice = (speaker?: string) => Boolean(speaker?.startsWith('REMOTE_') && speaker !== UNKNOWN_REMOTE_SPEAKER);
+  const heard = new Map<string, { seconds: number; lines: number }>();
+  for (const segment of transcript) {
+    if (!voice(segment.speaker)) continue;
+    const entry = heard.get(segment.speaker!) ?? { seconds: 0, lines: 0 };
+    entry.seconds += Math.max(0, segment.end - segment.start);
+    entry.lines += 1;
+    heard.set(segment.speaker!, entry);
+  }
+  const stray = ([, { seconds, lines }]: [string, { seconds: number; lines: number }]) =>
+    seconds < STRAY_VOICE_SECONDS && lines <= STRAY_VOICE_LINES;
+  const folded = new Set([...heard].some((entry) => !stray(entry)) ? [...heard].filter(stray).map(([id]) => id) : []);
+  const numbered = transcript.map((segment) => (folded.has(segment.speaker ?? '') ? { ...segment, speaker: UNKNOWN_REMOTE_SPEAKER } : segment));
+  const inOrder = [...new Set(numbered.toSorted((left, right) => left.start - right.start)
+    .flatMap((segment) => (segment.speaker?.startsWith('REMOTE_') ? [segment.speaker] : [])))];
+  let count = 0;
+  const speakers = inOrder.map((id) => ({ id, label: id === UNKNOWN_REMOTE_SPEAKER ? 'Unknown remote speaker' : `Remote speaker ${++count}` }));
+  return { transcript: numbered, speakers, folded };
+}
+
 function speakerAt(
   transcript: TranscriptSegment[],
   capturedAt: number,
