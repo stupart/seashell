@@ -3,9 +3,12 @@ import { LIVE_CAPTURE_SAMPLE_RATE } from './live-system-audio.ts';
 
 /**
  * A quiet microphone is raised before anything hears it: the files Whisper
- * reads, live text, the audible check and the meeting's coverage all get the
- * raised audio. Its health is still judged by what it sent (capture-health.ts),
- * so raising never makes a dead microphone look alive.
+ * reads and live text get the raised audio. Nothing is judged by how loud the
+ * raised audio is, since raising makes room noise loud too: its health by what
+ * it sent (capture-health.ts), so raising never makes a dead microphone look
+ * alive; and whether a chunk is worth live text, or counts as your side, by
+ * what it sent as well, or by a voice standing out from its room (voiced), so
+ * a raised room is never a reason to transcribe.
  *
  * Why: in a call, the call app's voice processing switches a Mac's built-in
  * microphone into the mode that sends its raw capsules (Core Audio logs the
@@ -48,16 +51,23 @@ export class MicrophoneGain {
     this.#rate = sampleRate;
   }
 
+  /** The room as measured so far: the energy of its quietest tenth, before any raising. Undefined before the first chunk. */
+  get room(): number | undefined {
+    return this.#room.length ? share(this.#room, ROOM_SHARE) : undefined;
+  }
+
   /** The next stretch of signed 16-bit mono PCM, raised. Unchanged, the same buffer, when nothing needs raising. */
   raise(pcm: Buffer): RaisedPcm {
     if (pcm.length % 2 !== 0) throw new Error('PCM contains an incomplete sample');
     const samples = new Int16Array(pcm.length / 2);
     for (let index = 0; index < samples.length; index++) samples[index] = pcm.readInt16LE(index * 2);
-    if (samples.length === 0) return { pcm, gainDb: 0 };
+    if (samples.length === 0) return { pcm, gainDb: 0, voiced: false };
     const target = this.#target(samples);
+    // Against the room with this chunk in it: weighed whole, as it is raised.
+    const voiced = hasVoiceAboveRoom(samples, this.room ?? 0, this.#rate);
     const gains = this.#gains(samples, target);
     const most = Math.max(...gains);
-    if (most <= 0) return { pcm, gainDb: 0 };
+    if (most <= 0) return { pcm, gainDb: 0, voiced };
     const output = Buffer.alloc(pcm.length);
     const step = this.#samples(STEP_MS);
     for (let index = 0; index + 1 < gains.length; index++) {
@@ -69,7 +79,7 @@ export class MicrophoneGain {
         output.writeInt16LE(Math.max(-32_768, Math.min(32_767, Math.round(samples[at]! * factor))), at * 2);
       }
     }
-    return { pcm: output, gainDb: Math.round(most * 10) / 10 };
+    return { pcm: output, gainDb: Math.round(most * 10) / 10, voiced };
   }
 
   #samples(milliseconds: number): number {
@@ -136,6 +146,26 @@ export interface RaisedPcm {
   readonly pcm: Buffer;
   /** The most any of it was raised, in dB: 0 when it is as the microphone sent it. */
   readonly gainDb: number;
+  /** A voice, or a sound as loud as one, stands out from the room in it (hasVoiceAboveRoom), judged on what was sent. */
+  readonly voiced: boolean;
+}
+
+/**
+ * Whether a voice stands out from the room: two 20 ms windows in a row at
+ * least VOICE_ABOVE_ROOM_DB over the room's energy, each with a sample heard
+ * clearly (HEARD_CLEARLY_PEAK). Judged on what the microphone sent against its
+ * room, so it is the same at any gain: a raised room never passes, and a quiet
+ * voice over a quieter room does. `room` is the room's energy (RMS) at the
+ * same gain as `samples`, and `gain` how far `samples` were raised.
+ */
+export function hasVoiceAboveRoom(samples: Int16Array, room: number, sampleRate = LIVE_CAPTURE_SAMPLE_RATE, gain = 1): boolean {
+  const floor = room * 10 ** (VOICE_ABOVE_ROOM_DB / 20);
+  let inRow = 0;
+  for (const window of levels(samples, Math.max(1, Math.round(sampleRate * ROOM_WINDOW_MS / 1_000)))) {
+    inRow = window.rms >= floor && window.peak >= HEARD_CLEARLY_PEAK * gain ? inRow + 1 : 0;
+    if (inRow >= 2) return true;
+  }
+  return false;
 }
 
 /** Never raised by more than this: what the final pass adds to quiet audio at most (quietAudioGain). */
@@ -152,7 +182,7 @@ const ROOM_WINDOWS = 1_500;
 const ROOM_SHARE = 0.1;
 /** A window this long, this far above the room and heard clearly, has a voice in it, or a sound as loud as one. */
 const VOICE_WINDOW_MS = 100;
-const VOICE_ABOVE_ROOM_DB = 12;
+export const VOICE_ABOVE_ROOM_DB = 12;
 /** The voice is the loudest tenth of the last 30 s of it, however long ago that was: a few knocks do not move it. */
 const VOICE_WINDOWS = 300;
 const VOICE_SHARE = 0.9;

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — your side at a proper level
+
+- **Your side at a proper level.** During a call, the call app switches a
+  Mac's built-in microphone to its raw capsules, and Seashell recorded them as
+  they came: a voice at a few hundred of 32,768, borderline for live text and
+  for knowing your side was heard. Seashell now raises a quiet microphone by up
+  to 30 dB as it saves it, keeping the room under -50 dBFS and never clipping;
+  the gain holds through pauses, so the room never swells between words. A
+  headset or any microphone already at a good level is left as it is, and one
+  that sends nothing, or too little for a voice, is never raised. No new
+  permission is needed.
+- **Live text is no busier.** Whether a chunk of your side is transcribed live
+  is judged on what the microphone sent, never on the raised audio: its sound
+  as sent, as before, or your voice standing out from the room. A raised room
+  on its own is never transcribed, and counts as your side no more than before.
+- **The final transcript hears it as before.** The quiet boost the final pass
+  and live text give quiet audio now counts what the recorder already added,
+  so raised audio is never louder, nor its room, than quiet audio always was:
+  phantom "Thank you" lines are still removed, and silence is still cut out
+  before Whisper.
+
 ## Unreleased — honest microphone warnings, and the call's own microphone
 
 - **No more warnings for listening.** "Microphone is quiet", "No clear
@@ -13,15 +34,6 @@
   mid-call; one whose level is too low to pick up a voice, after two minutes.
   You get one notification per meeting. A microphone that stops sending audio
   is still said at once.
-- **Your side at a proper level.** During a call, the call app switches a
-  Mac's built-in microphone to its raw capsules, and Seashell recorded them as
-  they came: a voice at a few hundred of 32,768, borderline for live text and
-  for knowing your side was heard. Seashell now raises a quiet microphone by up
-  to 30 dB before anything hears it, keeping the room under -50 dBFS and never
-  clipping; the gain holds through pauses, so the room never swells between
-  words. A headset or any microphone already at a good level is left as it is,
-  and one that sends nothing, or too little for a voice, is never raised. No
-  new permission is needed.
 - **The call's microphone:** when Meet, Zoom or another call app uses an input
   other than the Mac's default, Seashell records that input instead, so your
   side sounds as the call hears it. On any doubt it records the default, as

@@ -598,6 +598,7 @@ export default function App(props: {
     speaker: 'LOCAL' | 'SYSTEM',
     sessionGeneration = liveSessionGeneration.current,
     cleanupAfter = true,
+    raisedDb?: number,
   ) => {
     if (!existsSync(audioFile)) return;
     try {
@@ -640,7 +641,7 @@ export default function App(props: {
     if (selectedRoute === 'local' && !localAsrScheduler.current) {
       localAsrScheduler.current = new LiveAsrScheduler({
         maxPending: 4,
-        transcribe: async (path, signal) => await localAsrServer.current!.transcribe(path, signal),
+        transcribe: async (path, signal, raisedDb) => await localAsrServer.current!.transcribe(path, signal, raisedDb),
         onDepth: updateDepth,
       });
     }
@@ -680,6 +681,7 @@ export default function App(props: {
       end,
       speaker,
       sessionGeneration,
+      ...(raisedDb === undefined ? {} : { raisedDb }),
     }).then((result) => {
       if (result.status === 'completed' && result.text &&
           sessionGeneration === liveSessionGeneration.current && !isExiting.current) {
@@ -829,13 +831,16 @@ export default function App(props: {
             'LOCAL',
             sessionGeneration,
             false,
+            chunk.gainDb,
           );
         });
       },
       onLevel: (level) => {
         if (sessionGeneration !== liveSessionGeneration.current || healthTracker !== liveHealthTracker.current) return;
         setLiveHealth(healthTracker.pcm('microphone', level));
-        setListenerState(level.rmsDbfs >= -55 ? 'recording' : 'listening');
+        // A voice standing out from the room, not a fixed level: a quiet built-in microphone in a call
+        // sends a voice far under -55 dBFS, and a raised or noisy room is not you talking.
+        setListenerState(level.voiced ? 'recording' : 'listening');
       },
       onState: (update) => {
         if (sessionGeneration !== liveSessionGeneration.current || healthTracker !== liveHealthTracker.current) return;

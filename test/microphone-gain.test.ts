@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { captureCoverage, FAINT_WINDOW_MS, type CoverageChunk } from '../src/capture-health.ts';
 import { hasAudiblePcmSignal, pcmS16leSignalLevel } from '../src/live-system-audio.ts';
-import { CEILING, MAX_GAIN_DB, MicrophoneGain, ROOM_CEILING_DBFS, VOICE_PEAK } from '../src/microphone-gain.ts';
+import { CEILING, hasVoiceAboveRoom, MAX_GAIN_DB, MicrophoneGain, ROOM_CEILING_DBFS, VOICE_PEAK } from '../src/microphone-gain.ts';
 
 // Made-up audio only. 16 kHz mono, as the microphone recorder sends it.
 const RATE = 16_000;
@@ -56,10 +56,8 @@ test('a built-in microphone in a call is raised to a voice\'s level, from its fi
   const raised = chunks(sent).map((chunk) => ({ sent: chunk, ...gain.raise(chunk) }));
   for (const chunk of raised) {
     expect(chunk.gainDb).toBe(MAX_GAIN_DB);
-    // What made it borderline: the voice alone can pass the audible check, the room never does.
-    expect(hasAudiblePcmSignal(second(chunk.sent, 7))).toBe(false);
-    // Raised, the room is heard as a working microphone's is, and stays under the ceiling.
-    expect(hasAudiblePcmSignal(second(chunk.pcm, 7))).toBe(true);
+    expect(chunk.voiced).toBe(true);
+    // Raised, the room stays under its ceiling.
     expect(dbfs(pcmS16leSignalLevel(second(chunk.pcm, 7)).rms)).toBeLessThanOrEqual(ROOM_CEILING_DBFS);
     expect(dbfs(pcmS16leSignalLevel(second(chunk.pcm, 7)).rms)).toBeGreaterThan(ROOM_CEILING_DBFS - 4);
     // The voice lands near -12 dBFS, the level the final pass aims quiet audio at, and nothing near clipping.
@@ -150,16 +148,52 @@ test('what the health rules call silent or faint is never raised, so a dead micr
   expect(after.slice(0, FAINT_WINDOW_MS / (CHUNK_SECONDS * 1_000) - 1).every((gainDb) => gainDb === MAX_GAIN_DB)).toBe(true);
 });
 
-test('a meeting\'s coverage counts a quiet built-in microphone as your side once raised', () => {
-  // Five minutes: you speak a fifth of the time, the others the rest.
-  const sent = capsules(300, { talking: (at) => at % 50 < 10, seed: 51 });
+/** Whether the recorder sends a chunk to live text and counts it as your side (live-microphone.ts). */
+const audible = (gain: MicrophoneGain, chunk: Buffer) => hasAudiblePcmSignal(chunk) || gain.raise(chunk).voiced;
+
+test('a raised room is never worth live text; a voice is, even one too soft for the fixed floor', () => {
+  // Listening on a built-in microphone in a call: the raised room passes any fixed level, yet it is no reason to transcribe.
+  const listening = new MicrophoneGain();
+  listening.raise(capsules(CHUNK_SECONDS, { seed: 61 }));
+  for (const chunk of chunks(capsules(60, { talking: () => false, seed: 63 }))) {
+    const raised = listening.raise(chunk);
+    expect(raised.gainDb).toBe(MAX_GAIN_DB);
+    expect(hasAudiblePcmSignal(raised.pcm)).toBe(true);
+    expect(raised.voiced).toBe(false);
+    expect(hasAudiblePcmSignal(chunk)).toBe(false);
+  }
+  // A soft voice, its loudest samples 60: the fixed floor never heard it, and a voice standing out from the room does.
+  const soft = capsules(CHUNK_SECONDS, { voicePeak: 60, talking: (at) => at < 3, seed: 65 });
+  expect(hasAudiblePcmSignal(soft)).toBe(false);
+  expect(new MicrophoneGain().raise(soft).voiced).toBe(true);
+  // A headset's processed room at -45 dBFS: the fixed floor passes it, as it always did; it has no voice in it.
+  const headset = capsules(CHUNK_SECONDS, { roomRms: 184, talking: () => false, seed: 67 });
+  expect(hasAudiblePcmSignal(headset)).toBe(true);
+  expect(new MicrophoneGain().raise(headset).voiced).toBe(false);
+  // It is the same at any gain: judged against the room at that gain.
+  const raw = new Int16Array(soft.buffer, soft.byteOffset, soft.length / 2);
+  const louder = Int16Array.from(raw, (sample) => sample * 30);
+  const room = pcmS16leSignalLevel(soft.subarray(5 * RATE * 2)).rms;
+  expect(hasVoiceAboveRoom(raw, room)).toBe(true);
+  expect(hasVoiceAboveRoom(louder, room * 30, RATE, 30)).toBe(true);
+  expect(hasVoiceAboveRoom(louder.subarray(5 * RATE), room * 30, RATE, 30)).toBe(false);
+});
+
+test('a meeting\'s coverage counts your voice, never your raised room', () => {
+  // Five minutes: you speak softly a fifth of the time, the others the rest.
+  const sent = capsules(300, { voicePeak: 60, talking: (at) => at % 50 < 10, seed: 51 });
   const gain = new MicrophoneGain();
   const yours: CoverageChunk[] = chunks(sent).map((chunk, index) => ({
-    trackId: 'microphone', audible: hasAudiblePcmSignal(gain.raise(chunk).pcm),
+    trackId: 'microphone', audible: audible(gain, chunk),
     startMs: index * CHUNK_SECONDS * 1_000, endMs: (index + 1) * CHUNK_SECONDS * 1_000,
   }));
   const theirs: CoverageChunk[] = yours.map((chunk) => ({ ...chunk, trackId: 'system-audio', audible: true }));
   const coverage = captureCoverage([...yours, ...theirs]);
+  // Exactly the chunks you spoke in: one in five.
+  expect(yours.map((chunk) => chunk.audible)).toEqual(yours.map((_, index) => index % 5 === 0));
+  expect(coverage.yourSideAudibleShare).toBe(0.2);
   expect(coverage.yourSideMissing).toBe(false);
-  expect(coverage.yourSideAudibleShare).toBeGreaterThanOrEqual(0.9);
+  // As sent, the fixed floor heard none of it, and would have said your side was missing.
+  expect(captureCoverage([...chunks(sent).map((chunk, index) => ({ ...yours[index]!, audible: hasAudiblePcmSignal(chunk) })), ...theirs])
+    .yourSideMissing).toBe(true);
 }, 60_000);

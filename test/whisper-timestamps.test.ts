@@ -230,10 +230,11 @@ cp '${join(root, 'response.json')}' "$out.json"
       { offsets: { from: 3000, to: 3500 }, text: ' Thanks.' },
       { offsets: { from: 3800, to: 5600 }, text: ' again', tokens: [{ text: ' again', offsets: { from: 4200, to: 4700 }, t_dtw: 470 }] },
     ] });
-    let detections = 0;
+    let detections = 0, phantoms = -1;
     const units = await transcribeWithTimestamps(whisper.audio, {
       whisperCli: whisper.cli, modelPath: whisper.model, hardware: mac,
       detectSpeech: async () => { detections += 1; return [{ start: 10, end: 12 }, { start: 40, end: 41 }]; },
+      onPhantoms: (removed) => { phantoms = removed; },
     });
     expect(whisper.heardSeconds()).toBe(5.6);
     // "Thanks." was heard in the packed silence: it maps to quiet audio after
@@ -243,6 +244,7 @@ cp '${join(root, 'response.json')}' "$out.json"
       { start: 40, end: 40.5, anchor: 40.5, text: 'again' },
     ]);
     expect(detections).toBe(1);
+    expect(phantoms).toBe(1);
   });
 
   test('without speech detection, Whisper hears the whole track as before', async () => {

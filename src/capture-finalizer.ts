@@ -97,7 +97,10 @@ export function assembleCaptureTrack(
       peak = Math.max(peak, pcmS16leSignalLevel(pcm).peak);
     }
   }
-  const gain = options.normalizeQuiet ? quietAudioGain(peak) : 1;
+  // A microphone the recorder already raised (microphone-gain.ts) gets only what is left of the quiet boost,
+  // so its room stays where the recorder put it, under -50 dBFS, and the phantom check's quiet line holds.
+  const raisedDb = Math.max(0, ...chunks.map((chunk) => chunk.gainDb ?? 0));
+  const gain = options.normalizeQuiet ? quietAudioGain(peak, raisedDb) : 1;
   const output = destination ?? join(
     tmpdir(),
     `seashell-final-${manifest.sessionId}-${trackId}-${randomUUID()}.wav`,
@@ -306,8 +309,10 @@ export async function finalizeCaptureTranscript(
     const hasSystem = manifest.chunks.some((chunk) => chunk.trackId === 'system-audio');
     // Older captures used a whole-chunk average that dropped quiet/short speech.
     // Re-evaluate local raw audio instead of treating that old draft flag as truth.
+    // A chunk the recorder raised was judged on what it sent: its flag is the truth,
+    // and its raised room would pass a level check made now.
     const audibleMicrophone = manifest.chunks.some((chunk) => chunk.trackId === 'microphone' &&
-      (chunk.audible || (!options.remoteRoute && hasAudiblePcmSignal(wavPcm(
+      (chunk.audible || (!options.remoteRoute && chunk.gainDb === undefined && hasAudiblePcmSignal(wavPcm(
         readVerifiedCaptureChunk(absoluteManifest, chunk), captureChunkPath(absoluteManifest, chunk),
       )))));
     const audibleSystem = manifest.chunks.some((chunk) =>

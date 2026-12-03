@@ -212,8 +212,9 @@ export class CaptureHealthTracker {
     const previous = this.#value[source];
     if (previous.state === 'disabled' || previous.state === 'stopped' || previous.state === 'released') return this.#value;
     const now = Math.max(this.#value.updatedAtUnixMs, nowUnixMs);
-    // This mirrors only the capture meter's signal floor, not speech recognition.
-    const signal = audible === true || (audible === undefined && Boolean(level && level.peak >= 64 && level.rmsDbfs >= -60));
+    // This mirrors only the capture meter's signal floor, not speech recognition; or, for the
+    // microphone, a voice standing out from its room, however quiet the microphone.
+    const signal = audible === true || (audible === undefined && Boolean(level && (level.voiced === true || (level.peak >= 64 && level.rmsDbfs >= -60))));
     const problem = source === 'microphone' ? this.microphoneProblem(level, audible, now) : undefined;
     const code = problem === 'silent' ? MICROPHONE_SILENT_CODE : problem === 'faint' ? MICROPHONE_FAINT_CODE : undefined;
     const message = problem === 'silent' ? MICROPHONE_SILENT_MESSAGE : problem === 'faint' ? MICROPHONE_FAINT_MESSAGE : undefined;

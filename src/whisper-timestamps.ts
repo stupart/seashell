@@ -233,6 +233,8 @@ export interface TimestampTranscriptionOptions {
   detectSpeech?: (wavPath: string) => Promise<SpeechRegion[] | undefined>;
   /** Spellings to prefer, as Whisper's initial prompt (vocabulary.ts). Unset: the owner's vocabulary; empty: none. */
   prompt?: string;
+  /** How many units the phantom check removed (scripts/replay-mic-gain.ts). */
+  onPhantoms?: (removed: number) => void;
 }
 
 /** whisper.cpp started and then failed; spawn failures are plain errors. */
@@ -379,7 +381,10 @@ export async function transcribeWithTimestamps(
 
     const units = timedUnitsFromWhisperJson(parsed);
     // The phantom check runs on the track's own clock, against its own audio.
-    return await dropPhantomUnits(packing ? unpackUnits(units, packing) : units, filePath, async () => speech);
+    const unpacked = packing ? unpackUnits(units, packing) : units;
+    const kept = await dropPhantomUnits(unpacked, filePath, async () => speech);
+    options.onPhantoms?.(unpacked.length - kept.length);
+    return kept;
   } finally {
     rmSync(tempDirectory, { recursive: true, force: true });
     stopTrackingTemp();
