@@ -74,7 +74,10 @@ const open = () => {
 const first = open();
 try {
   await until(() => screen().includes('1 Notes'), 'the meeting opens');
-  await first.type('2', '/', 'p', 'i');
+  await first.type('2');
+  // On a loaded Mac the tab can land after the next key, so wait for it.
+  await until(() => screen().includes('Line 1 of a made-up call.'), 'the transcript tab is open');
+  await first.type('/', 'p', 'i');
   await until(() => screen().includes('Search: pi'), 'a search is typed');
   // Homebrew finishes installing the newer Seashell, its own launcher last.
   writeFileSync(join(keg, 'bin', 'seashell'), '#!/bin/bash\n', { mode: 0o755 });
