@@ -127,7 +127,7 @@ import {
   type MeetingSignalSnapshot,
 } from './meeting-automation.ts';
 import { acquireMeetingWatchLock, type MeetingWatchLock } from './watch-lock.ts';
-import { anonymousSpeakerLabel, applySpeakerLabels, EvidenceSpeakerLabeler } from './speaker-labeling.ts';
+import { anonymousSpeakerLabel, applySpeakerLabels, EvidenceSpeakerLabeler, inviteeEvidence } from './speaker-labeling.ts';
 import { buildMeetingContext } from './meeting-context.ts';
 import { afterMeetingReady, askAutomationApprovalWithDialog } from './automations.ts';
 import { runAutomaticExtractors } from './extractors.ts';
@@ -1315,16 +1315,7 @@ export default function App(props: {
                 },
               } : {}),
             });
-            const attendeeEvidence = targetMeeting.attendees.length > 0
-              ? {
-                  attendees: targetMeeting.attendees.map((attendee) => ({
-                    name: attendee.name,
-                    ...(attendee.email === undefined ? {} : { email: attendee.email }),
-                  })),
-                  screenshots: [],
-                  activeSpeakers: [],
-                }
-              : undefined;
+            const attendeeEvidence = inviteeEvidence(targetMeeting.attendees);
             const labeled = attendeeEvidence
               ? await applySpeakerLabels(finalized, new EvidenceSpeakerLabeler(), attendeeEvidence) as TranscriptRecord
               : finalized;
