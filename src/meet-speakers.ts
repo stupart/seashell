@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { probeBackgroundMeetingAccessibility } from './meeting-accessibility-permission.ts';
 import { meetingHostRegistrationWarning } from './meeting-host-registration.ts';
+import { sameApplicationFamily } from './meeting-automation.ts';
 import type { CaptureSessionStore, CaptureSessionManifest } from './capture-session.ts';
 import { namesAgree } from './speaker-labeling.ts';
 import type { Speaker, TranscriptSegment } from './transcript-types.ts';
@@ -12,11 +13,25 @@ import type { VoiceMatch } from './voiceprints.ts';
 
 export type MeetBrowser = 'chrome' | 'safari';
 export type MeetBrowserMode = MeetBrowser | 'auto';
+/**
+ * Whether a recording of this app reads Meet. A call noticed from the
+ * microphone names the process that holds it, and browsers hold it in a helper:
+ * Safari in com.apple.WebKit.GPU, Chrome in com.google.Chrome.helper. Matching
+ * the browser's own ID left every such recording without its Meet reader, so
+ * a Safari call that took the microphone at Meet's preview never had names.
+ */
 export function meetBrowserMatchesApp(browser: MeetBrowserMode | 'off' | undefined, bundleId?: string): boolean {
-  return Boolean(browser && browser !== 'off' && (!bundleId ||
-    (browser === 'auto' ? ['com.google.Chrome', 'com.apple.Safari'].includes(bundleId)
-      : bundleId === (browser === 'chrome' ? 'com.google.Chrome' : 'com.apple.Safari'))));
+  if (!browser || browser === 'off') return false;
+  const apps = browser === 'auto' ? ['com.google.Chrome', 'com.apple.Safari'] : [browser === 'chrome' ? 'com.google.Chrome' : 'com.apple.Safari'];
+  return !bundleId || apps.some(app => sameApplicationFamily(bundleId, app));
 }
+/**
+ * The browsers the Accessibility helper reads Meet's speaker names from
+ * (readsNames in native/macos-meeting-accessibility.swift). A call in another
+ * browser is still detected, but has no names to read.
+ */
+export const MEET_NAME_BROWSERS: readonly MeetBrowser[] = ['chrome'];
+const browserName = (browser?: MeetBrowser) => (browser === 'chrome' ? 'Chrome' : 'Safari');
 export interface MeetParticipant { id: string; name: string; self: boolean; speaking: boolean }
 export interface MeetSnapshot { meeting: string; joined: boolean; participants: MeetParticipant[] }
 export type MeetSpeakerSource = NonNullable<TranscriptSegment['speakerSource']>;
@@ -191,7 +206,7 @@ export async function probeMeetSpeakers(
   };
   const blocked = results.find(result => result.state !== 'idle' && result !== active[0]);
   if (active.length === 1 && !blocked) return {
-    ...active[0]!, detail: `${active[0]!.detail} · ${active[0]!.browser === 'chrome' ? 'Chrome' : 'Safari'}`,
+    ...active[0]!, detail: `${active[0]!.detail} · ${browserName(active[0]!.browser)}`,
   };
   if (blocked) {
     // A positively joined call can be recorded even when another browser is
@@ -199,7 +214,7 @@ export async function probeMeetSpeakers(
     if (active.length === 1 && blocked.state !== 'permission') return {
       ...active[0]!, state: 'unavailable', absenceConfirmed: false,
       snapshot: { ...active[0]!.snapshot!, participants: [] },
-      detail: `Meet detected; speaker names are paused until all browser windows can be checked. ${blocked.detail}`,
+      detail: `Meet detected in ${browserName(active[0]!.browser)}; speaker names are paused until ${browserName(blocked.browser)} can be read. ${blocked.detail}`,
     };
     return { ...blocked, snapshot: undefined };
   }
@@ -408,8 +423,12 @@ export function startMeetSpeakerReader(options: {
     try { write(sampleAt(snapshot, (end - origin) / 1000, probe.browser, probe.source)); }
     catch { stop(); probe = { state: 'unavailable', detail: 'Meet speaker names are unavailable: speaker evidence could not be saved.' }; }
     options.onStatus?.(probe);
+    // A call in a browser that gives no names has nothing to time against
+    // speech: read it no more often than when no call is seen, and leave the
+    // browser running the call alone.
+    const naming = probe.state === 'connected' && (!probe.browser || MEET_NAME_BROWSERS.includes(probe.browser));
     if (!stopped) {
-      timer = setTimeout(poll, probe.state === 'connected' ? options.pollMs ?? 500
+      timer = setTimeout(poll, naming ? options.pollMs ?? 500
         : incomplete ? options.incompleteRewalkMs ?? INCOMPLETE_REWALK_MS : 5000);
       timer.unref();
     }

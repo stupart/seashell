@@ -52,8 +52,23 @@ for (const state of ['permission', 'unavailable', 'ambiguous'] as const) {
       expect(result.absenceConfirmed).not.toBe(true);
     } else expect(result.snapshot).toBeUndefined();
     if (state !== 'ambiguous') expect(result.detail).toContain('Safari');
+    if (state === 'unavailable') expect(result.detail).toStartWith('Meet detected in Chrome; speaker names are paused until Safari can be read.');
   });
 }
+
+test('a call noticed from the microphone reads Meet in the browser whose helper holds it', () => {
+  // Browsers hold the microphone in a helper process, which is what a call noticed from it names.
+  expect(meetBrowserMatchesApp('auto', 'com.apple.WebKit.GPU')).toBe(true);
+  expect(meetBrowserMatchesApp('safari', 'com.apple.WebKit.GPU')).toBe(true);
+  expect(meetBrowserMatchesApp('auto', 'com.google.Chrome.helper')).toBe(true);
+  expect(meetBrowserMatchesApp('chrome', 'com.google.Chrome.helper')).toBe(true);
+  expect(meetBrowserMatchesApp('chrome', 'com.apple.WebKit.GPU')).toBe(false);
+  expect(meetBrowserMatchesApp('safari', 'com.google.Chrome.helper')).toBe(false);
+  expect(meetBrowserMatchesApp('off', 'com.apple.Safari')).toBe(false);
+  expect(meetBrowserMatchesApp(undefined, 'com.apple.Safari')).toBe(false);
+  expect(meetBrowserMatchesApp('auto', 'com.microsoft.edgemac')).toBe(false);
+  expect(meetBrowserMatchesApp('auto')).toBe(true);
+});
 
 test('automatic browser checks run concurrently, share cancellation and preserve explicit overrides', async () => {
   const controller = new AbortController();
@@ -174,6 +189,32 @@ test('during a call, a page the browser only partly answers for is read again in
     await Bun.sleep(0);
     expect(waits).toContain(30_000);
     expect(waits).not.toContain(5_000);
+  } finally { globalThis.setTimeout = original; reader.stop(); cleanup(root); }
+});
+
+test('during a call in a browser that gives no names, the page is read every 5 s, not twice a second', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'seashell-meet-unnamed-'));
+  const store = new CaptureSessionStore({ libraryDir: root, sessionId: 'unnamed', startedAtUnixMs: 1000 });
+  const waits: number[] = [];
+  const original = globalThis.setTimeout;
+  globalThis.setTimeout = ((callback: () => void, milliseconds?: number) => {
+    waits.push(milliseconds ?? 0);
+    return original(callback, milliseconds);
+  }) as typeof setTimeout;
+  let answered!: () => void;
+  const done = new Promise<void>(resolve => { answered = resolve; });
+  const reader = startMeetSpeakerReader({ browser: 'auto', store, now: () => 2000,
+    probe: async () => ({ state: 'connected', detail: 'Meet detected in Safari', browser: 'safari',
+      snapshot: { meeting, joined: true, participants: [] } }),
+    onStatus: () => answered(),
+  });
+  try {
+    await done;
+    await Bun.sleep(0);
+    expect(waits).toContain(5_000);
+    expect(waits).not.toContain(500);
+    // The call is still bound to its browser; there is just no one to name.
+    expect(readMeetSamples(store.manifestPath, store.manifest)).toEqual([{ at: 1, meeting, browser: 'safari' }]);
   } finally { globalThis.setTimeout = original; reader.stop(); cleanup(root); }
 });
 

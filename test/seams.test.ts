@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import {
   applySpeakerLabels,
   EvidenceSpeakerLabeler,
+  inviteeEvidence,
   parseSpeakerLabelingEvidence,
   type SpeakerLabeler,
 } from '../src/speaker-labeling.ts';
@@ -108,6 +109,61 @@ test('self-identification and peer handoffs resolve only roster names', async ()
   ]);
 });
 
+test('an invitee listed only by address never becomes a name, and still makes a shared first name ambiguous', async () => {
+  const document: StructuredTranscript = {
+    transcript: [
+      { start: 0, end: 2, speaker: 'SPEAKER_00', text: 'Over to Sam.' },
+      { start: 2, end: 5, speaker: 'SPEAKER_01', text: 'Thanks. The numbers are in.' },
+      { start: 5, end: 7, speaker: 'SPEAKER_00', text: 'Robin, can you take the next one?' },
+      { start: 7, end: 9, speaker: 'SPEAKER_02', text: 'Sure.' },
+    ],
+    speakers: [
+      { id: 'SPEAKER_00', label: 'SPEAKER_00' },
+      { id: 'SPEAKER_01', label: 'Remote speaker 1' },
+      { id: 'SPEAKER_02', label: 'Remote speaker 2' },
+    ],
+  };
+  const labeled = await applySpeakerLabels(document, new EvidenceSpeakerLabeler(), {
+    attendees: [
+      { name: 'sam@example.com', email: 'sam@example.com' },
+      { name: 'robin@example.com', email: 'robin@example.com' },
+      { name: 'Robin Vale', email: 'rvale@example.org' },
+    ],
+    screenshots: [],
+  });
+  expect(labeled.speakers).toEqual(document.speakers);
+});
+
+test('an invitee who declined is never a name, and still makes a shared first name ambiguous', async () => {
+  const document: StructuredTranscript = {
+    transcript: [
+      { start: 0, end: 2, speaker: 'SPEAKER_00', text: "Hi, I'm Ada." },
+      { start: 2, end: 4, speaker: 'SPEAKER_01', text: "And I'm Alex." },
+    ],
+    speakers: [
+      { id: 'SPEAKER_00', label: 'Remote speaker 1' },
+      { id: 'SPEAKER_01', label: 'Remote speaker 2' },
+    ],
+  };
+  const evidence = inviteeEvidence([
+    { name: 'Ada Example', email: 'ada@example.com', response: 'declined' },
+    { name: 'Alex Kim', email: 'alex.kim@example.com', response: 'declined' },
+    { name: 'Alex Smith', email: 'alex.smith@example.com', response: 'accepted' },
+  ])!;
+  expect(evidence.attendees[0]).toEqual({ name: 'Ada Example', email: 'ada@example.com', response: 'declined' });
+  expect((await applySpeakerLabels(document, new EvidenceSpeakerLabeler(), evidence)).speakers).toEqual(document.speakers);
+  // The same words name both once nobody declined.
+  const coming = inviteeEvidence([{ name: 'Ada Example', response: 'accepted' }, { name: 'Alex Smith' }])!;
+  expect((await applySpeakerLabels(document, new EvidenceSpeakerLabeler(), coming)).speakers.map((s) => s.label))
+    .toEqual(['Ada Example', 'Alex Smith']);
+});
+
+test('invitee evidence is nothing without an invitee who might come', () => {
+  expect(inviteeEvidence([])).toBeUndefined();
+  expect(inviteeEvidence([{ name: 'Ada Example', response: 'declined' }])).toBeUndefined();
+  expect(inviteeEvidence([{ name: 'Ada Example' }])).toEqual({ attendees: [{ name: 'Ada Example' }], screenshots: [], activeSpeakers: [] });
+});
+
 test('ambiguous roster aliases and conflicting evidence stay anonymous', async () => {
   const document: StructuredTranscript = {
     transcript: [
@@ -145,6 +201,9 @@ test('speaker evidence JSON is normalized and validated', () => {
   expect(() => parseSpeakerLabelingEvidence({
     activeSpeakers: [{ capturedAt: -1, name: 'Ada' }],
   })).toThrow('observation 0 is invalid');
+  expect(parseSpeakerLabelingEvidence({ attendees: [{ name: 'Ada', response: 'declined' }] }).attendees)
+    .toEqual([{ name: 'Ada', response: 'declined' }]);
+  expect(() => parseSpeakerLabelingEvidence({ attendees: [{ name: 'Ada', response: 2 }] })).toThrow('attendee 0 is invalid');
 });
 
 test('provider-neutral enrichment seam adds optional structured insights', async () => {
