@@ -102,9 +102,9 @@ try {
   writeBackgroundWatchStatus(library, { phase: 'recording', sessionId: second.id });
   await until(() => screen().includes('Second meeting live text.'), 'next meeting opens in its own transcript');
   await type('h'); await type('\x1b[B'); await type('\r');
-  // Narrow, the slot is cut short; the title still names the meeting being read.
-  assert(screen().includes(columns >= 80 ? 'Design meeting' : 'Saved · audio needs review') && screen().includes(columns >= 80 ? '● Another call is recording' : '● Another')
-    && screen().includes('l go to the call'),
+  // Narrow, the slot gives way; the title still names the meeting being read, its end the recording's ●, and l leads the key bar.
+  assert(screen().includes(columns >= 80 ? 'Design meeting' : 'Saved · audio needs review') && (columns < 80 || screen().includes('Another call is recording'))
+    && screen().split('\n')[0]!.includes('●') && screen().includes('l go to the call'),
     `history view keeps its identity while another call records\n${screen()}`);
   await type('l');
   writeBackgroundWatchStatus(library, { phase: 'recording', sessionId: second.id }, Date.now() - 31_000);

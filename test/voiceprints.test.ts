@@ -14,7 +14,7 @@ import { findTranscriptRecord, renameTranscriptSpeaker, saveTranscriptRecord, tr
 import type { TranscriptRecord } from '../src/transcript-types.ts';
 import {
   applyVoiceSuggestions, forgetExpiredMeetingVoices, forgetVoiceprint, listVoiceprints, matchKnownVoices, rememberVoice, saveMeetingVoices,
-  voicesDirectory,
+  teachableVoices, voicesDirectory,
 } from '../src/voiceprints.ts';
 
 let root = '';
@@ -274,4 +274,11 @@ test('the labeler itself drops a suggestion the meeting\'s evidence contradicts'
     evidence: { screenshots: [], attendees: [{ name: 'Ada Example' }, { name: 'Grace Example' }] },
   });
   expect(speakers).toEqual([{ id: 'REMOTE_SPEAKER_00', label: 'Remote speaker 1' }]);
+});
+
+test('a meeting says which of its voices naming would teach: those kept with enough clean speech', () => {
+  const spans: Array<[number, number]> = [[0, 40]];
+  saveMeetingVoices('kickoff', new Map([['REMOTE_00', { ...voice(0), spans }], ['REMOTE_01', { ...voice(1, 0, 2, 4), spans }]]));
+  expect([...teachableVoices('kickoff')]).toEqual(['REMOTE_00']);
+  expect(teachableVoices('never-separated').size).toBe(0);
 });

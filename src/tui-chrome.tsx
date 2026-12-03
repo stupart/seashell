@@ -141,7 +141,33 @@ export function withFix(hints: readonly Hint[], status?: TitleStatus): Hint[] {
 function Marked(props: { text: string; calm?: string }) {
   const at = props.calm ? props.text.indexOf(props.calm) : -1;
   if (at > 0) return <><Marked text={props.text.slice(0, at)} /><Text dimColor>{props.calm}</Text>{props.text.slice(at + props.calm!.length)}</>;
-  return props.text.startsWith('● ') ? <><Text color="red">●</Text>{props.text.slice(1)}</> : <>{props.text}</>;
+  return /^●(?: |$)/u.test(props.text) ? <><Text color="red">●</Text>{props.text.slice(1)}</> : <>{props.text}</>;
+}
+
+/** Space's recording at the end of the title line, quiet: dim, but for a recording's red ●. */
+function Recorder(props: { text: string }) {
+  return /^●(?: |$)/u.test(props.text) ? <><Text color="red">●</Text><Text dimColor>{props.text.slice(1)}</Text></>
+    : <Text dimColor>{props.text}</Text>;
+}
+
+/** What Space does, for the title line's right end. */
+export interface RecorderHint {
+  /** Whole first, then what a narrower window has room for. */
+  forms: readonly string[];
+  /** A recording's ● holds its place whatever else the line says; a key alone gives way to a warning. */
+  firm: boolean;
+}
+
+/**
+ * What Space does on this screen: record by hand, or stop the recording, with its clock while it runs.
+ * Where Space types or a sheet has it, only the recording is said; where the title already says the
+ * recording, only the key.
+ */
+export function recorderHint(state: { recording?: { clock: string } | undefined; key: boolean; inTitle?: boolean }): RecorderHint {
+  if (!state.recording) return { forms: state.key ? ['space record'] : [], firm: false };
+  if (state.inTitle) return { forms: state.key ? ['space stop'] : [], firm: false };
+  const { clock } = state.recording;
+  return { forms: state.key ? [`● ${clock} · space stop`, `● ${clock}`, '●'] : [`● ${clock}`, '●'], firm: true };
 }
 
 /**
@@ -156,30 +182,54 @@ export function ScreenTitle(props: { name: string; color?: Tone; bold?: boolean;
    * meeting's title: "Call ended · writing notes…" for "Call ended · Design review  Audio saved · writing notes". */
   short?: string;
   /** Part of the name said calmly, in dim: " · filming your screen" in "● Recording 0:20 · filming your screen". */
-  calm?: string }) {
+  calm?: string;
+  /** What Space does, at the line's right end: as much of it as fits. */
+  recorder?: RecorderHint }) {
   const { stdout } = useStdout();
   const columns = stdout?.columns ?? 80;
   const room = columns - 2;
   // The name of the app is there on a wide window and never on a narrow one, so it does not come and go with the status.
   const brand = columns >= 72;
   const lead = 2 + (brand ? 9 : 0);
+  const forms = props.recorder?.forms ?? [];
   const layout = (name: string, keep: number | undefined, withDetail: boolean) => {
     const nameWidth = name ? 2 + width(name) : 0;
-    // The status gives way to its short form, then to a short screen name: a long meeting title is cut before it.
-    const fits = (text?: string) => text !== undefined && lead + nameWidth + 2 + width(text) <= room;
     // One more column for the … that ends a cut name.
-    const statusRoom = room - lead - Math.min(nameWidth, 3 + (keep ?? width(name))) - 2;
-    // A dim status with no fix only informs ("Watching for calls"): it shows whole or not at all, and never cuts the name.
-    const informs = !props.status?.color && !props.status?.fix;
-    const statusText = !props.status ? undefined : fits(props.status.text) ? props.status.text : fits(props.status.short) ? props.status.short
-      : !informs && statusRoom >= 8 ? cutEnd(props.status.short ?? props.status.text, statusRoom) : undefined;
+    const keptName = Math.min(nameWidth, 3 + (keep ?? width(name)));
+    // A recording's least form keeps its place first: whatever else the line says leaves room for its ●.
+    const least = forms.at(-1);
+    const reserved = props.recorder?.firm && least !== undefined ? 2 + width(least) : 0;
+    // A dim status only informs ("Watching for calls", "Another call is recording", whose key still leads the key bar):
+    // it shows whole or not at all, never cuts the name, and gives way to Space. One in colour needs the person, and
+    // comes before Space's key.
+    const informs = !props.status?.color;
+    // The status gives way to its short form, then to a short screen name: a long meeting title is cut before it.
+    const fits = (text?: string): text is string => text !== undefined && lead + nameWidth + 2 + width(text) + reserved <= room;
+    const statusRoom = room - lead - keptName - 2 - reserved;
+    const said = !props.status || informs ? [] : [props.status.text, props.status.short].filter(fits);
+    const alerts = said.length ? said : props.status && !informs && statusRoom >= 8 ? [cutEnd(props.status.short ?? props.status.text, statusRoom)] : [];
+    // Then Space says as much as fits beside it and the part of the name that must stay: the name's tail gives way
+    // to Space, as it does to a warning. Beside a warning, though, Space's key alone takes only the room the warning
+    // leaves, and never cuts the name further; a recording's ● and clock may. A warning keeps its whole words unless
+    // its short form lets a recording say more.
+    const nameBeside = (alert?: string) => !alert || props.recorder?.firm ? keptName
+      : Math.min(nameWidth, Math.max(keptName, room - lead - 2 - width(alert)));
+    const fullest = (alert?: string) => forms.findIndex((form) => lead + nameBeside(alert) + (alert ? 2 + width(alert) : 0) + 2 + width(form) <= room);
+    const rank = (alert?: string) => { const index = fullest(alert); return index < 0 ? forms.length : index; };
+    const alert = alerts.reduce<string | undefined>((best, candidate) => best === undefined || rank(candidate) < rank(best) ? candidate : best, undefined);
+    const alertWidth = alert ? 2 + width(alert) : 0;
+    const recorder = forms[fullest(alert)];
+    const recorderWidth = recorder === undefined ? 0 : 2 + width(recorder);
+    const informing = props.status && informs ? [props.status.text, props.status.short]
+      .find((text) => text !== undefined && lead + nameWidth + 2 + width(text) + recorderWidth <= room) : undefined;
+    const statusText = alert ?? informing;
     const statusWidth = statusText ? 2 + width(statusText) : 0;
-    const detail = withDetail && props.detail && lead + nameWidth + 2 + width(props.detail) + statusWidth <= room ? props.detail : undefined;
-    return { name, statusText, detail };
+    const detail = withDetail && props.detail && lead + nameWidth + 2 + width(props.detail) + statusWidth + recorderWidth <= room ? props.detail : undefined;
+    return { name, statusText, recorder, detail };
   };
   const whole = layout(props.name, props.keep, true);
   // No room for the detail: the short name says its part that matters instead of the meeting's title.
-  const { name, statusText, detail } = props.short && props.detail && !whole.detail ? layout(props.short, undefined, false) : whole;
+  const { name, statusText, recorder, detail } = props.short && props.detail && !whole.detail ? layout(props.short, undefined, false) : whole;
   return <Box flexDirection="column" flexShrink={0}>
     <Box justifyContent="space-between">
       {/* Keyed by its shape, as the key bar is, so a longer title is measured afresh. */}
@@ -187,8 +237,10 @@ export function ScreenTitle(props: { name: string; color?: Tone; bold?: boolean;
         <Text bold={props.bold ?? true} {...(props.color ? { color: props.color } : {})}><Marked text={name} {...(props.calm ? { calm: props.calm } : {})} /></Text>
         {detail ? <Text dimColor>  {detail}</Text> : null}
       </Text>
-      {statusText && <Box flexShrink={0} marginLeft={2}>
-        <Text {...(props.status?.color ? { color: props.status.color } : { dimColor: true })}><Marked text={statusText} /></Text>
+      {(statusText || recorder) && <Box key={`${statusText ?? ''}|${recorder === undefined ? '' : width(recorder)}`} flexShrink={0} marginLeft={2}>
+        {statusText && <Text {...(props.status?.color ? { color: props.status.color } : { dimColor: true })}><Marked text={statusText} /></Text>}
+        {statusText && recorder ? <Text>  </Text> : null}
+        {recorder && <Text><Recorder text={recorder} /></Text>}
       </Box>}
     </Box>
     <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(1, room))}</Text>
@@ -230,10 +282,10 @@ export function Paragraph(props: { text: string; width: number; color?: Tone; di
 
 export const HELP_ROWS: ReadonlyArray<readonly [string, string]> = [
   ['Go', 'Enter read · h meetings · / search · ↑↓ move · Esc back · q quit, recording carries on'],
-  ['Meeting', '1 notes · 2 transcript · 3 chat · a ask · + add a note · u draft a follow-up · g write notes, with a template · r name speakers · w watch video · c copy · e export · o open folder · d move to Trash'],
+  ['Meeting', '1 notes · 2 transcript · 3 chat · ←→ switch tabs · a ask · + add a note · u draft a follow-up · g write notes, with a template · r name speakers · w watch video · c copy · e export · o open folder · d move to Trash'],
   ['Transcript', 't show/hide times · s show/hide speakers · l latest words · n next match'],
   ['When asked', 'y record · n ignore'],
-  ['Recording', 'starts and stops with the call · + note this moment · a catch up: "What did I miss?" · space record or stop by hand · V record with video · i audio help'],
+  ['Recording', 'starts and stops with the call · + note this moment · a catch up: "What did I miss?" · space record or stop by hand, from any screen · V record with video · i audio help'],
   ['Next', 'b meetings coming up, and their briefs'],
   // Each of these keeps to one row of a 56-column window, so help and both of its marks fit 24 rows.
   ['Add', 'f import · F import and separate speakers'],

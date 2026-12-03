@@ -7,6 +7,7 @@ import { loadConfig, updateMeetingConfig } from './config.ts';
 import { CLI_HELP, parseCliArgs } from './cli-args.ts';
 import { executeCliCommand } from './cli-runtime.ts';
 import { withNewerEngine } from './humain-client.ts';
+import { RELOAD_EXIT_CODE } from './window-update.ts';
 
 try {
   const command = parseCliArgs(process.argv.slice(2));
@@ -31,7 +32,11 @@ try {
     render(<App guide />);
   } else if (command.kind === 'tui') {
     process.stdout.write('\x1B[2J\x1B[0f');
-    render(<App libraryDir={command.libraryDir} />);
+    const ui = render(<App libraryDir={command.libraryDir} />);
+    await ui.waitUntilExit();
+    // A window that stepped aside for a newer Seashell has put the terminal back; it leaves now, whatever
+    // else is still winding down, so the launcher can open the newer one in its place.
+    if (process.exitCode === RELOAD_EXIT_CODE) process.exit(RELOAD_EXIT_CODE);
   } else {
     process.exitCode = await executeCliCommand(command);
   }
