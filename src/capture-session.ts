@@ -30,6 +30,7 @@ import {
   writeFile,
 } from 'fs/promises';
 import { basename, dirname, join, resolve } from 'path';
+import type { CallMicrophoneChoice } from './call-microphone.ts';
 import type { AudioSourceOpened } from './live-system-audio.ts';
 
 export const CAPTURE_SESSION_SCHEMA_VERSION = '0.1' as const;
@@ -150,6 +151,9 @@ type CaptureSessionEvent =
   | { readonly type: 'session.started'; readonly at: string; readonly manifest: CaptureSessionManifest }
   /** A capture source opened (live-system-audio.ts AudioSourceOpened): diagnostics, never replayed into the manifest. */
   | { readonly type: 'source.opened'; readonly at: string; readonly trackId: CaptureTrackId; readonly source: AudioSourceOpened }
+  /** The input the microphone was set to record, and why (call-microphone.ts): diagnostics, never replayed into the manifest. */
+  | { readonly type: 'microphone.input'; readonly at: string; readonly deviceUid?: string; readonly reason: CallMicrophoneChoice['reason'];
+      readonly outcome: 'chosen' | 'could-not-open' }
   | { readonly type: 'chunk.committed'; readonly at: string; readonly chunk: CaptureChunk }
   | { readonly type: 'capture.discontinuity'; readonly at: string; readonly discontinuity: CaptureDiscontinuity }
   | { readonly type: 'video.segment'; readonly at: string; readonly segment: CaptureVideoSegment }
@@ -647,6 +651,16 @@ export class CaptureSessionStore {
   recordSourceOpenedAsync(trackId: CaptureTrackId, source: AudioSourceOpened): Promise<void> {
     const task = this.commitTail.then(() => appendDurablyAsync(this.journalPath, {
       type: 'source.opened', at: new Date().toISOString(), trackId, source,
+    }));
+    this.commitTail = task.then(() => {}, () => {});
+    return task;
+  }
+
+  /** Note in the journal which input the microphone was set to record, and why; or that it could not open. */
+  recordMicrophoneInputAsync(choice: CallMicrophoneChoice, outcome: 'chosen' | 'could-not-open'): Promise<void> {
+    const task = this.commitTail.then(() => appendDurablyAsync(this.journalPath, {
+      type: 'microphone.input', at: new Date().toISOString(),
+      ...(choice.deviceUid === undefined ? {} : { deviceUid: choice.deviceUid }), reason: choice.reason, outcome,
     }));
     this.commitTail = task.then(() => {}, () => {});
     return task;

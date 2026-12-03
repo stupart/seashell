@@ -186,6 +186,21 @@ test('a reopened input is judged afresh, but what was said stays until the micro
   expect(micProblem(health)?.resolvedAtUnixMs).toBe(48_500);
 });
 
+test('the input a recording takes is kept with its health and read back; a malformed one is refused', () => {
+  const health = new CaptureHealthTracker({ nowUnixMs: 0 });
+  health.microphoneDevice({ deviceUid: 'AppleUSBAudioEngine:Made Up:Desk Mic:1234:1', reason: 'call-device' }, 100);
+  expect(health.snapshot.microphone.device).toEqual({ uid: 'AppleUSBAudioEngine:Made Up:Desk Mic:1234:1', reason: 'call-device', sinceUnixMs: 100 });
+  health.microphoneDevice({ reason: 'call-uses-default' }, 200);
+  expect(health.snapshot.microphone.device).toEqual({ reason: 'call-uses-default', sinceUnixMs: 200 });
+  const saved = JSON.parse(JSON.stringify(health.snapshot));
+  expect(parseCaptureHealth(saved)).toEqual(health.snapshot);
+  expect(parseCaptureHealth({ ...saved, microphone: { ...saved.microphone, device: { reason: 'guessed', sinceUnixMs: 1 } } })).toBeUndefined();
+  expect(parseCaptureHealth({ ...saved, systemAudio: { ...saved.systemAudio, device: saved.microphone.device } })).toBeUndefined();
+  // Health written before rc37 has no device, and reads as before.
+  const { device: _device, ...older } = saved.microphone;
+  expect(parseCaptureHealth({ ...saved, microphone: older })?.microphone.device).toBeUndefined();
+});
+
 const chunks = (track: CoverageChunk['trackId'], audible: number, total: number, startMs = 0): CoverageChunk[] =>
   Array.from({ length: total }, (_, index) => ({ trackId: track, audible: index < audible, startMs: startMs + index * 10_000, endMs: startMs + (index + 1) * 10_000 }));
 

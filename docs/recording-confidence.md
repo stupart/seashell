@@ -29,6 +29,15 @@ quieter than a peak of 98. Nonquiet signal detection also cannot establish that
 the intended person's words were recorded. The final transcript and, when
 necessary, retained audio remain the evidence to review.
 
+The microphone records the input the call app records from, when one reading
+of the meeting signals names exactly one device for the call's processes
+(Safari's is `com.apple.WebKit.GPU`) and it is not the default input; on any
+doubt, the default input. Mid-call it follows only a change every reading has
+shown for 10 s, at most once a minute, opening the new input before letting the
+old one go. Health keeps the input and why (`microphone.device`), the capture
+journal each change (`microphone.input`). `meeting.microphone.followCall: false`
+keeps the default input.
+
 ## Persistence and recovery
 
 Each capture has a private `capture-health.json` sidecar. It records current

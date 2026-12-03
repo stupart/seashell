@@ -8,6 +8,7 @@ import {
   type CommittedCaptureChunk,
 } from './capture-session.ts';
 import { CaptureHealthTracker, CaptureHealthWriter, type CaptureHealthSnapshot } from './capture-health.ts';
+import type { CallMicrophoneChoice } from './call-microphone.ts';
 import {
   startMicrophoneCapture,
   type MicrophoneCaptureHandle,
@@ -57,6 +58,13 @@ export interface DurableLiveCaptureHandle {
   /** Open the microphone again after releaseMicrophone, when the call comes back. */
   reopenMicrophone?(): void;
   /**
+   * Record another input, to follow the call's (call-microphone.ts). The new
+   * microphone opens beside the old, which records on until the new one's
+   * first samples arrive, so nothing is lost to the change; if it cannot open,
+   * the old one carries on. False when no change was started.
+   */
+  switchMicrophone?(choice: CallMicrophoneChoice): boolean;
+  /**
    * Hold the recording for a possible resume. The helpers keep running, so
    * the tap, the aggregate device and the microphone stay open, and nothing
    * is rebuilt when the call comes back; but nothing they hear is kept. The
@@ -76,6 +84,8 @@ export interface StartDurableLiveCaptureOptions {
   readonly sessionId?: string;
   readonly startedAt?: Date;
   readonly microphone?: boolean;
+  /** Which input the microphone records, and why; the default input when absent (call-microphone.ts). */
+  readonly microphoneChoice?: CallMicrophoneChoice;
   readonly systemAudio?: boolean;
   readonly chunkMilliseconds?: number;
   readonly onStatus?: (status: DurableLiveCaptureStatus) => void;
@@ -88,6 +98,14 @@ export interface StartDurableLiveCaptureOptions {
   readonly videoStarter?: typeof startVideoTrack;
   /** Tests only: CAPTURE_STOP_DEADLINE_MS. */
   readonly stopDeadlineMs?: number;
+}
+
+/** A microphone opening on another input, beside the one recording, until it opens or fails. */
+interface IncomingMicrophone {
+  readonly token: object;
+  readonly choice: CallMicrophoneChoice;
+  handle?: MicrophoneCaptureHandle;
+  outcome?: 'opened' | 'failed';
 }
 
 function sessionId(now: Date): string {
@@ -115,6 +133,12 @@ export function startDurableLiveCapture(
   /** Only the current microphone's callbacks speak for its health; a released one's last chunk is still saved. */
   let microphoneToken: object | undefined;
   let microphoneReleased = false;
+  /** The input the microphone records now; a reopened microphone takes it too. */
+  let microphoneChoice = options.microphoneChoice;
+  /** A microphone opening on another input, until its first samples arrive or it fails (switchMicrophone). */
+  let incoming: IncomingMicrophone | undefined;
+  /** Inputs that could not be opened beside the recording one: not tried again in this capture. */
+  const unopenable = new Set<string>();
   let systemAudio: SystemAudioCaptureHandle | undefined;
   let video: VideoTrackHandle | undefined;
   /** Videos stopped by a pause; stop waits for them to close too. */
@@ -125,6 +149,7 @@ export function startDurableLiveCapture(
   let captureFailure: Error | undefined;
   let audioSavedThroughMs = 0;
   const health = new CaptureHealthTracker({ microphone: options.microphone, systemAudio: options.systemAudio });
+  if (microphoneChoice && options.microphone !== false) health.microphoneDevice(microphoneChoice);
   if (videoState) health.video(videoState);
   const healthWriter = new CaptureHealthWriter(store.root);
   let healthWriteFailed = false;
@@ -163,39 +188,96 @@ export function startDurableLiveCapture(
     });
   };
 
+  /** Each input the microphone is set to record is kept in the capture's journal, with why. Diagnostics: never allowed to stop the audio. */
+  const noteMicrophone = (choice: CallMicrophoneChoice, outcome: 'chosen' | 'could-not-open') => {
+    void store.recordMicrophoneInputAsync(choice, outcome).catch(() => {});
+  };
+  /** Let go of a microphone still opening on another input: the recording is pausing, letting go, or stopping. */
+  const abandonIncoming = () => {
+    const next = incoming;
+    incoming = undefined;
+    if (!next?.handle) return;
+    releasedMicrophones.push(next.handle);
+    next.handle.stop();
+  };
+  /** The microphone that was opening on another input opened or failed: it takes over, or goes. */
+  const settleIncoming = () => {
+    const next = incoming;
+    if (!next?.handle || !next.outcome) return;
+    if (next.outcome === 'failed' || stopping || paused || microphoneReleased || !microphone) {
+      abandonIncoming();
+      if (next.outcome === 'failed') {
+        if (next.choice.deviceUid) unopenable.add(next.choice.deviceUid);
+        noteMicrophone(next.choice, 'could-not-open');
+      }
+      return;
+    }
+    incoming = undefined;
+    const outgoing = microphone;
+    microphone = next.handle;
+    microphoneToken = next.token;
+    microphoneChoice = next.choice;
+    releasedMicrophones.push(outgoing);
+    outgoing.stop();
+    microphoneState = 'active';
+    health.microphoneDevice(next.choice);
+    noteMicrophone(next.choice, 'chosen');
+    status(true);
+  };
+  const startMicrophone = (token: object, deviceUid: string | undefined) => {
+    const current = () => microphoneToken === token;
+    return (options.microphoneStarter ?? startMicrophoneCapture)({
+      sessionStartedAtUnixMs: startedAt.getTime(),
+      ...(options.chunkMilliseconds === undefined ? {} : { chunkMilliseconds: options.chunkMilliseconds }),
+      ...(deviceUid ? { deviceUid } : {}),
+      onChunk: (chunk) => {
+        if (current()) health.pcm('microphone', chunk.level, chunk.audible);
+        commit({
+          sourcePath: chunk.path,
+          trackId: 'microphone',
+          startSeconds: chunk.startSeconds,
+          endSeconds: chunk.endSeconds,
+          audible: chunk.audible,
+          clock: chunk.clock,
+        });
+      },
+      onLevel: (level) => {
+        if (!current()) return;
+        microphoneLevel = level; health.pcm('microphone', level); status();
+      },
+      // Diagnostics: never allowed to stop the audio.
+      onOpened: (opened) => { void store.recordSourceOpenedAsync('microphone', opened).catch(() => {}); },
+      // The input it was asked for failed; it records the default input from now on.
+      onDeviceFallback: () => {
+        if (!current() || !microphoneChoice?.deviceUid) return;
+        noteMicrophone(microphoneChoice, 'could-not-open');
+        microphoneChoice = { reason: 'call-device-failed' };
+        health.microphoneDevice(microphoneChoice);
+        noteMicrophone(microphoneChoice, 'chosen');
+        status(true);
+      },
+      onState: (update) => {
+        if (incoming?.token === token) {
+          // Its first samples, or a failure before them, settle it; nothing it says speaks for the recording.
+          const failed = update.state === 'unavailable' || update.state === 'stopped' || update.code !== undefined;
+          if (update.state !== 'active' && !failed) return;
+          incoming.outcome ??= update.state === 'active' && !failed ? 'opened' : 'failed';
+          settleIncoming();
+          return;
+        }
+        if (!current()) return;
+        microphoneState = update.state;
+        health.state('microphone', update);
+        if (update.state === 'unavailable') fail(new Error(update.message ?? 'Microphone unavailable'));
+        status();
+      },
+    });
+  };
   const openMicrophone = () => {
     const token = {};
     microphoneToken = token;
-    const current = () => microphoneToken === token;
     try {
-      microphone = (options.microphoneStarter ?? startMicrophoneCapture)({
-        sessionStartedAtUnixMs: startedAt.getTime(),
-        ...(options.chunkMilliseconds === undefined ? {} : { chunkMilliseconds: options.chunkMilliseconds }),
-        onChunk: (chunk) => {
-          if (current()) health.pcm('microphone', chunk.level, chunk.audible);
-          commit({
-            sourcePath: chunk.path,
-            trackId: 'microphone',
-            startSeconds: chunk.startSeconds,
-            endSeconds: chunk.endSeconds,
-            audible: chunk.audible,
-            clock: chunk.clock,
-          });
-        },
-        onLevel: (level) => {
-          if (!current()) return;
-          microphoneLevel = level; health.pcm('microphone', level); status();
-        },
-        // Diagnostics: never allowed to stop the audio.
-        onOpened: (opened) => { void store.recordSourceOpenedAsync('microphone', opened).catch(() => {}); },
-        onState: (update) => {
-          if (!current()) return;
-          microphoneState = update.state;
-          health.state('microphone', update);
-          if (update.state === 'unavailable') fail(new Error(update.message ?? 'Microphone unavailable'));
-          status();
-        },
-      });
+      microphone = startMicrophone(token, microphoneChoice?.deviceUid);
       if (paused) microphone.pause?.();
     } catch (error) {
       microphoneState = 'unavailable';
@@ -204,7 +286,10 @@ export function startDurableLiveCapture(
       fail(normalized);
     }
   };
-  if (options.microphone !== false) openMicrophone();
+  if (options.microphone !== false) {
+    openMicrophone();
+    if (microphoneChoice) noteMicrophone(microphoneChoice, 'chosen');
+  }
   if (options.systemAudio !== false) {
     try {
       systemAudio = (options.systemAudioStarter ?? startSystemAudioCapture)({
@@ -297,6 +382,7 @@ export function startDurableLiveCapture(
     ...(readsMeet ? { speakerFor: (segment: TranscriptSegment) => meetReader?.speakerFor(segment) } : {}),
     releaseMicrophone() {
       if (stopping || microphoneReleased || !microphone) return;
+      abandonIncoming();
       microphoneReleased = true;
       const released = microphone;
       microphoneToken = undefined;
@@ -314,12 +400,28 @@ export function startDurableLiveCapture(
       openMicrophone();
       status(true);
     },
+    switchMicrophone(choice: CallMicrophoneChoice) {
+      if (stopping || paused || microphoneReleased || !microphone || incoming || choice.deviceUid === microphoneChoice?.deviceUid ||
+        (choice.deviceUid !== undefined && unopenable.has(choice.deviceUid))) return false;
+      const next: IncomingMicrophone = { token: {}, choice };
+      incoming = next;
+      try { next.handle = startMicrophone(next.token, choice.deviceUid); }
+      catch {
+        incoming = undefined;
+        noteMicrophone(choice, 'could-not-open');
+        return false;
+      }
+      // A starter may answer before it returns.
+      settleIncoming();
+      return true;
+    },
     pause(reason = 'meeting-paused') {
       if (stopping || paused) return;
       paused = true;
       meetReader?.stop();
       meetReader = undefined;
       if (video) { pausedVideos.push(video); video.stop(); video = undefined; }
+      abandonIncoming();
       microphone?.pause?.();
       systemAudio?.pause?.();
       microphoneLevel = undefined;
@@ -345,6 +447,7 @@ export function startDurableLiveCapture(
     stop(reason = 'meeting-signal-ended') {
       if (stopping) return stopping;
       meetReader?.stop();
+      abandonIncoming();
       microphone?.stop();
       systemAudio?.stop();
       video?.stop();

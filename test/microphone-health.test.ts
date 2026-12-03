@@ -227,3 +227,23 @@ test('a never-PCM child ignoring normal termination is forcibly bounded', async 
     expect(states.at(-1)?.diagnostic).toMatchObject({ reason: 'startup-timeout', signal: 'SIGKILL' });
   } finally { capture.stop(); await capture.done; }
 }, 12_000);
+
+test('a recorder that fails on the input it was asked for retries on the default input, and says so once', async () => {
+  let fallbacks = 0;
+  const failing = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(), deviceUid: 'Made-Up-Mic:1',
+    command: process.execPath, commandArgs: ['-e', 'process.exit(1)'], maxRestarts: 2, restartDelayMs: 10,
+    onState: () => {}, onChunk: chunk => rmSync(chunk.path), onDeviceFallback: () => { fallbacks++; } });
+  await failing.done;
+  expect(fallbacks).toBe(1);
+  // macOS refusing the microphone is the helper's permission, not the device's.
+  let refusedFallbacks = 0;
+  const states: MicrophoneStateUpdate[] = [];
+  const refused = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(), deviceUid: 'Made-Up-Mic:1',
+    command: process.execPath, commandArgs: ['-e', 'process.exit(77)'], permissionRecheckMs: 10,
+    onState: state => states.push(state), onChunk: chunk => rmSync(chunk.path), onDeviceFallback: () => { refusedFallbacks++; } });
+  try {
+    await until(() => states.some(state => state.code === 'microphone_permission'));
+    await Bun.sleep(100);
+    expect(refusedFallbacks).toBe(0);
+  } finally { refused.stop(); await refused.done; }
+});

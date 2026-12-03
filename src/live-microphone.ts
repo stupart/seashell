@@ -55,8 +55,11 @@ export interface StartMicrophoneOptions {
   /** Each attempt's input, once its first samples arrive. */
   readonly onOpened?: (opened: AudioSourceOpened) => void;
   /** Record this input device (its Core Audio UID) instead of the default, and the default while it is
-   * disconnected. Only helpers from MICROPHONE_DEVICE_UID_PROTOCOL know it; older ones record the default. */
+   * disconnected. Only helpers from MICROPHONE_DEVICE_UID_PROTOCOL know it; older ones record the default.
+   * An attempt on it that fails is retried on the default input (onDeviceFallback). */
   readonly deviceUid?: string;
+  /** An attempt on deviceUid failed: every attempt after it records the default input. */
+  readonly onDeviceFallback?: () => void;
   /** Test/development override; production uses defaultMicrophoneRecorder(). */
   readonly command?: string;
   readonly commandArgs?: readonly string[];
@@ -156,8 +159,10 @@ export function startMicrophoneCapture(options: StartMicrophoneOptions): Microph
   /** That was said, and rechecks say nothing until the microphone opens or fails another way. */
   let awaitingPermission = false;
   let cancelDelay: (() => void) | undefined;
+  /** The input asked for, until an attempt on it fails: a device the helper cannot open must never cost the recording its microphone. */
+  let deviceUid = options.deviceUid;
   const retryLabel = () => Number.isFinite(maximumRestarts) ? `${restarts + 1}/${maximumRestarts}` : String(restarts + 1);
-  const start = () => startMicrophoneAttempt({ ...options, onState(update) {
+  const start = () => startMicrophoneAttempt({ ...options, deviceUid, onState(update) {
     refused = update.diagnostic?.reason === 'permission';
     if (refused) {
       if (!awaitingPermission && !stopped) options.onState(update);
@@ -183,6 +188,8 @@ export function startMicrophoneCapture(options: StartMicrophoneOptions): Microph
       let delay = options.permissionRecheckMs ?? MICROPHONE_PERMISSION_RECHECK_MS;
       // Permission is never given up on during a recording, whatever the restart limit.
       if (!refused) {
+        // macOS allows the helper, not a device; any other failure may be the device's.
+        if (deviceUid !== undefined) { deviceUid = undefined; options.onDeviceFallback?.(); }
         if (restarts >= maximumRestarts) return;
         // A recorder that ran for a while before failing is a fresh problem.
         if (Date.now() - attemptStartedAt >= 60_000) restarts = 0;

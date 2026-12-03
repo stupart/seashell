@@ -55,6 +55,11 @@ export interface AudioInputProcess {
   readonly pid: number;
   readonly bundleId: string;
   readonly name: string;
+  /**
+   * The input devices it records from, by Core Audio UID (call-microphone.ts).
+   * Absent when the helper could not name them all, and from helpers before rc37.
+   */
+  readonly inputDeviceUids?: readonly string[];
 }
 
 export interface MeetingSignalSnapshot {
@@ -68,6 +73,8 @@ export interface MeetingSignalSnapshot {
    */
   readonly complete?: boolean;
   readonly frontmostBundleId?: string;
+  /** The Mac's default input device, by UID; absent when unread, and from helpers before rc37. */
+  readonly defaultInputDeviceUid?: string;
   readonly inputProcesses: readonly AudioInputProcess[];
 }
 
@@ -179,6 +186,17 @@ function object(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** A device UID as Core Audio gives it, or nothing: a field the helper got wrong never costs the snapshot. */
+function deviceUid(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() && value.length <= 512 && !/[\p{Cc}]/u.test(value) ? value : undefined;
+}
+
+function deviceUids(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value) || value.length > 16) return undefined;
+  const uids = value.map(deviceUid);
+  return uids.every((uid) => uid !== undefined) ? Object.freeze(uids as string[]) : undefined;
+}
+
 function safeInteger(value: unknown, label: string): number {
   if (!Number.isSafeInteger(value) || Number(value) < 0) {
     throw new Error(`${label} must be a non-negative integer`);
@@ -198,10 +216,12 @@ export function parseMeetingSignalSnapshot(value: unknown): MeetingSignalSnapsho
         typeof raw.name !== 'string') {
       throw new Error(`Meeting signal input process ${index} is invalid`);
     }
+    const devices = deviceUids(raw.inputDeviceUids);
     return Object.freeze({
       pid: safeInteger(raw.pid, `Meeting signal input process ${index} pid`),
       bundleId: raw.bundleId.trim(),
       name: raw.name.trim(),
+      ...(devices ? { inputDeviceUids: devices } : {}),
     });
   });
   return Object.freeze({
@@ -212,6 +232,7 @@ export function parseMeetingSignalSnapshot(value: unknown): MeetingSignalSnapsho
     ...(typeof value.frontmostBundleId === 'string' && value.frontmostBundleId.trim()
       ? { frontmostBundleId: value.frontmostBundleId.trim() }
       : {}),
+    ...(deviceUid(value.defaultInputDeviceUid) ? { defaultInputDeviceUid: value.defaultInputDeviceUid as string } : {}),
     inputProcesses: Object.freeze(inputProcesses),
   });
 }

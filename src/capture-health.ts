@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadCaptureSession, type CaptureChunk } from './capture-session.ts';
+import type { CallMicrophoneReason } from './call-microphone.ts';
 import type { PcmSignalLevel, SystemAudioStateUpdate } from './live-system-audio.ts';
 
 export type CaptureHealthSource = 'microphone' | 'systemAudio';
@@ -20,6 +21,13 @@ export interface CaptureHealthWarning {
   readonly lastAtUnixMs: number;
   readonly resolvedAtUnixMs?: number;
 }
+/** Which input the microphone records, and why (call-microphone.ts). */
+export interface CaptureMicrophoneDevice {
+  /** Its Core Audio UID; absent for the Mac's default input. */
+  readonly uid?: string;
+  readonly reason: CallMicrophoneReason;
+  readonly sinceUnixMs: number;
+}
 export interface CaptureSourceHealth {
   readonly state: CaptureHealthState;
   readonly updatedAtUnixMs: number;
@@ -35,6 +43,8 @@ export interface CaptureSourceHealth {
    * (capture-overrun). Absent when none was lost.
    */
   readonly lostSeconds?: number;
+  /** The microphone only: the input it records, from the recorder's choice, when one was made. */
+  readonly device?: CaptureMicrophoneDevice;
   /** At most one entry per kind, retained through recovery and finalization. */
   readonly warnings: readonly CaptureHealthWarning[];
 }
@@ -114,6 +124,8 @@ const kinds: readonly CaptureHealthWarningKind[] = ['quiet', 'reconnecting', 'un
 const videoStates: readonly CaptureVideoState[] = ['starting', 'recording', 'waiting', 'stopped', 'unavailable'];
 /** Warnings that only sound, not just more PCM, resolves. */
 const untilSignal: readonly CaptureHealthWarningKind[] = ['quiet', 'one-sided'];
+const reasons: readonly CallMicrophoneReason[] = ['call-device', 'call-uses-default', 'call-device-unclear', 'call-device-unknown', 'no-call-app', 'setting-off',
+  'call-device-failed'];
 /** Warnings about audio already lost: nothing that arrives later resolves them. */
 const lasting: readonly CaptureHealthWarningKind[] = ['dropped'];
 /** More than this many seconds of a source lost to a busy Mac is said. A few dropped buffers are not. */
@@ -241,6 +253,18 @@ export class CaptureHealthTracker {
     if (silentFor >= (input.heard ? SILENT_AFTER_SOUND_MS : SILENT_FROM_START_MS)) this.#problem = 'silent';
     else if (!this.#problem && now - input.openedAt >= FAINT_WINDOW_MS && input.loudest.every(bucket => bucket.peak <= FAINT_PEAK)) this.#problem = 'faint';
     return this.#problem;
+  }
+  /**
+   * The input the microphone records, chosen at the start or changed to
+   * follow the call's (call-microphone.ts). A new input is judged afresh.
+   */
+  microphoneDevice(device: { readonly deviceUid?: string; readonly reason: CallMicrophoneReason }, nowUnixMs = Date.now()): CaptureHealthSnapshot {
+    const previous = this.#value.microphone;
+    if (previous.state === 'disabled' || previous.state === 'stopped') return this.#value;
+    const now = Math.max(this.#value.updatedAtUnixMs, nowUnixMs);
+    this.#input = undefined;
+    const uid = clean(device.deviceUid, 512);
+    return this.set('microphone', { ...previous, device: Object.freeze({ ...(uid ? { uid } : {}), reason: device.reason, sinceUnixMs: now }) }, now);
   }
   /**
    * Audio the Mac was too busy to keep: the capture helper's ring filled
@@ -383,6 +407,9 @@ export function parseCaptureHealth(value: unknown): CaptureHealthSnapshot | unde
         (item.lostSeconds !== undefined && !seconds(item.lostSeconds)) ||
         !optionalTime(item.lastSignalAtUnixMs) || !optionalText(item.code, 100) || !optionalText(item.message, 600) ||
         !Array.isArray(item.warnings) || item.warnings.length > kinds.length) return;
+    const device = item.device;
+    if (device !== undefined && (source !== 'microphone' || !device || typeof device !== 'object' || !reasons.includes(device.reason) ||
+        !optionalText(device.uid, 512) || !timestamp(device.sinceUnixMs))) return;
     const seen = new Set<string>();
     for (const warning of item.warnings) {
       if (!warning || !kinds.includes(warning.kind) || seen.has(warning.kind) || typeof warning.message !== 'string' ||
@@ -400,6 +427,8 @@ export function parseCaptureHealth(value: unknown): CaptureHealthSnapshot | unde
     ...(item.lastSignalAtUnixMs === undefined ? {} : { lastSignalAtUnixMs: item.lastSignalAtUnixMs }),
     ...(item.code === undefined ? {} : { code: item.code }), ...(item.message === undefined ? {} : { message: item.message }),
     ...(item.lostSeconds === undefined ? {} : { lostSeconds: item.lostSeconds }),
+    ...(item.device === undefined ? {} : { device: { ...(item.device.uid === undefined ? {} : { uid: item.device.uid }),
+      reason: item.device.reason, sinceUnixMs: item.device.sinceUnixMs } }),
   });
   const coverage = raw.coverage && { yourSideAudibleSeconds: raw.coverage.yourSideAudibleSeconds, otherSideAudibleSeconds: raw.coverage.otherSideAudibleSeconds,
     ...(raw.coverage.yourSideAudibleShare === undefined ? {} : { yourSideAudibleShare: raw.coverage.yourSideAudibleShare }),
@@ -421,8 +450,8 @@ export function readCaptureHealth(directory: string): CaptureHealthSnapshot | un
 /** Key excludes continuous PCM timestamps, which are persisted at most once/sec. */
 export function captureHealthTransitionKey(health: CaptureHealthSnapshot): string {
   return JSON.stringify([...sources.map(source => {
-    const { state, code, message, warnings } = health[source];
-    return { state, code, message, signal: health[source].lastSignalAtUnixMs !== undefined,
+    const { state, code, message, warnings, device } = health[source];
+    return { state, code, message, device: device ?? null, signal: health[source].lastSignalAtUnixMs !== undefined,
       warnings: warnings.map(w => ({ kind: w.kind, code: w.code, message: w.message, resolved: w.resolvedAtUnixMs !== undefined })) };
   }), health.video ?? null]);
 }
