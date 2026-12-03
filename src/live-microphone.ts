@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'child_process';
 import { existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { MicrophoneGain } from './microphone-gain.ts';
 import { onChildSettled, stopAudioHelper } from './process-lifecycle.ts';
 import { StallClock } from './stall-clock.ts';
 import { helperProtocolAtLeast, MICROPHONE_RUNTIME_HELPER, prepareMicrophoneRuntimeHelper } from './runtime-host.ts';
@@ -25,8 +26,12 @@ export interface MicrophoneChunk {
   readonly endSeconds: number;
   readonly sequence: number;
   readonly source: 'microphone';
+  /** Judged on the audio as saved, raised when quiet (microphone-gain.ts). */
   readonly audible: boolean;
+  /** What the microphone sent, before any raising: its health is judged by this (capture-health.ts). */
   readonly level: PcmSignalLevel;
+  /** The most the saved audio was raised, in dB; absent when it is as the microphone sent it. */
+  readonly gainDb?: number;
   readonly clock: LiveCaptureClock;
 }
 
@@ -219,6 +224,8 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
     options.chunkMilliseconds ?? LIVE_CAPTURE_CHUNK_MILLISECONDS,
   );
   const minimumChunkMilliseconds = options.minimumChunkMilliseconds ?? 500;
+  /** Each input is weighed afresh: a restart may be another device. */
+  const gain = new MicrophoneGain(LIVE_CAPTURE_SAMPLE_RATE);
   const captureStartedAtUnixMs = Date.now();
   let clock: LiveCaptureClock | undefined;
   let requestedStop = false;
@@ -287,8 +294,9 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
     const startSeconds = (originOffset + chunk.startFrame * 1_000 / LIVE_CAPTURE_SAMPLE_RATE) / 1_000;
     const endSeconds = (originOffset + chunk.endFrame * 1_000 / LIVE_CAPTURE_SAMPLE_RATE) / 1_000;
     const level = pcmS16leSignalLevel(chunk.pcm);
-    const audible = hasAudiblePcmSignal(chunk.pcm);
-    const path = writeLivePcmChunk(chunk, 'microphone');
+    const raised = gain.raise(chunk.pcm);
+    const audible = hasAudiblePcmSignal(raised.pcm);
+    const path = writeLivePcmChunk({ ...chunk, pcm: raised.pcm }, 'microphone');
     try {
       options.onChunk(Object.freeze({
         path,
@@ -298,6 +306,7 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
         source: 'microphone' as const,
         audible,
         level,
+        ...(raised.gainDb > 0 ? { gainDb: raised.gainDb } : {}),
         clock,
       }));
     } catch (error) {

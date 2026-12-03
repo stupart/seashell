@@ -13,6 +13,15 @@
   mid-call; one whose level is too low to pick up a voice, after two minutes.
   You get one notification per meeting. A microphone that stops sending audio
   is still said at once.
+- **Your side at a proper level.** During a call, the call app switches a
+  Mac's built-in microphone to its raw capsules, and Seashell recorded them as
+  they came: a voice at a few hundred of 32,768, borderline for live text and
+  for knowing your side was heard. Seashell now raises a quiet microphone by up
+  to 30 dB before anything hears it, keeping the room under -50 dBFS and never
+  clipping; the gain holds through pauses, so the room never swells between
+  words. A headset or any microphone already at a good level is left as it is,
+  and one that sends nothing, or too little for a voice, is never raised. No
+  new permission is needed.
 - **The call's microphone:** when Meet, Zoom or another call app uses an input
   other than the Mac's default, Seashell records that input instead, so your
   side sounds as the call hears it. On any doubt it records the default, as

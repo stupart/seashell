@@ -57,6 +57,9 @@ export interface CaptureChunk {
   readonly bytes: number;
   readonly sha256: string;
   readonly audible: boolean;
+  /** The microphone only: the most this chunk was raised, in dB, because the microphone was quiet
+   * (microphone-gain.ts). Absent when it is as the microphone sent it, and in chunks saved before rc37. */
+  readonly gainDb?: number;
   readonly clock?: CaptureClockEvidence;
   readonly committedAt: string;
 }
@@ -278,6 +281,7 @@ function assertChunk(chunk: CaptureChunk, root: string): void {
     !Number.isSafeInteger(chunk.bytes) || chunk.bytes < 44 ||
     !/^[a-f0-9]{64}$/.test(chunk.sha256) ||
     typeof chunk.audible !== 'boolean' ||
+    (chunk.gainDb !== undefined && (typeof chunk.gainDb !== 'number' || !Number.isFinite(chunk.gainDb) || chunk.gainDb <= 0)) ||
     typeof chunk.committedAt !== 'string'
   ) throw new Error('Capture manifest contains an invalid chunk');
   if (chunk.clock !== undefined && (
@@ -503,6 +507,7 @@ export class CaptureSessionStore {
     readonly startSeconds: number;
     readonly endSeconds: number;
     readonly audible: boolean;
+    readonly gainDb?: number;
     readonly clock?: CaptureClockEvidence;
   }): CommittedCaptureChunk {
     if (!existsSync(options.sourcePath)) throw new Error(`Capture chunk is missing: ${options.sourcePath}`);
@@ -533,6 +538,7 @@ export class CaptureSessionStore {
       bytes: statSync(destination).size,
       sha256: sha256(destination),
       audible: options.audible,
+      ...(options.gainDb === undefined ? {} : { gainDb: options.gainDb }),
       ...(options.clock === undefined ? {} : { clock: Object.freeze({ ...options.clock }) }),
       committedAt,
     });
@@ -557,6 +563,7 @@ export class CaptureSessionStore {
     readonly startSeconds: number;
     readonly endSeconds: number;
     readonly audible: boolean;
+    readonly gainDb?: number;
     readonly clock?: CaptureClockEvidence;
   }): Promise<CommittedCaptureChunk> {
     const task = this.commitTail.then(async () => {
@@ -593,6 +600,7 @@ export class CaptureSessionStore {
         bytes: details.size,
         sha256: await sha256Async(destination),
         audible: options.audible,
+        ...(options.gainDb === undefined ? {} : { gainDb: options.gainDb }),
         ...(options.clock === undefined ? {} : { clock: Object.freeze({ ...options.clock }) }),
         committedAt,
       });

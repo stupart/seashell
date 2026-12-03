@@ -733,6 +733,7 @@ export default function App(props: {
     startSeconds: number;
     endSeconds: number;
     audible: boolean;
+    gainDb?: number;
     clock: LiveCaptureClock;
     generation: number;
   }): Promise<Awaited<ReturnType<CaptureSessionStore['commitChunkAsync']>> | null> => {
@@ -747,6 +748,7 @@ export default function App(props: {
         startSeconds: options.startSeconds,
         endSeconds: options.endSeconds,
         audible: options.audible,
+        ...(options.gainDb === undefined ? {} : { gainDb: options.gainDb }),
         clock: options.clock,
       }).catch((captureError: unknown) => {
       cleanupFile(options.path);

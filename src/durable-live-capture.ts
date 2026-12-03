@@ -238,6 +238,7 @@ export function startDurableLiveCapture(
           startSeconds: chunk.startSeconds,
           endSeconds: chunk.endSeconds,
           audible: chunk.audible,
+          ...(chunk.gainDb === undefined ? {} : { gainDb: chunk.gainDb }),
           clock: chunk.clock,
         });
       },

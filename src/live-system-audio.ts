@@ -472,7 +472,7 @@ export function hasAudiblePcmSignal(pcm: Uint8Array): boolean {
   return false;
 }
 
-/** Modest gain for quiet ASR copies; durable capture audio remains untouched. */
+/** Modest gain for quiet ASR copies. A quiet microphone is already raised as it is saved (microphone-gain.ts); this is for what is still quiet. */
 export function quietAudioGain(peak: number): number {
   return peak > 0 && peak < 4096 ? Math.min(32, 8192 / peak) : 1;
 }

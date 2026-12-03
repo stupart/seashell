@@ -103,13 +103,15 @@ export const SILENT_FROM_START_MS = 15_000;
  * had stretches of up to 22 s: a headset changing mode, a device muted for a moment. */
 export const SILENT_AFTER_SOUND_MS = 45_000;
 /** A microphone whose loudest sample stays at or below FAINT_PEAK for this
- * long is too low for a voice, even with the 30 dB the final pass adds to quiet
- * audio. Healthy calls' quietest two minutes peaked at 98 or more. */
+ * long is too low for a voice, even with the 30 dB Seashell raises a quiet
+ * microphone by. Healthy calls' quietest two minutes peaked at 98 or more.
+ * Judged on what the microphone sent, before that raising (microphone-gain.ts),
+ * which never raises a microphone that is faint or silent by these rules. */
 export const FAINT_WINDOW_MS = 120_000;
-const FAINT_PEAK = 8;
+export const FAINT_PEAK = 8;
 /** Either problem ends only once the microphone is heard this clearly, so a
  * level that hovers near the line is said once, not over and over. */
-const HEARD_CLEARLY_PEAK = 32;
+export const HEARD_CLEARLY_PEAK = 32;
 /** The faint window is kept as the loudest sample of each of these. */
 const FAINT_BUCKET_MS = 10_000;
 /** "A few minutes" of the others talking before a meeting's coverage is judged. */
