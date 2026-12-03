@@ -260,6 +260,62 @@ test('a resumed meeting reopens its capture bundle and continues on the original
   for (const chunk of chunks) readVerifiedCaptureChunk(join(libraryDir, '_Capture', 'resumed-call', 'manifest.json'), chunk);
 });
 
+/**
+ * Made-up PCM shaped like a Mac's built-in microphone in a call, as Seashell receives it: its raw
+ * capsules, a room within ±3 and a voice peaking at 200 for half of each second. Or, with no voice
+ * and the room within ±2, digital silence: a dead input.
+ */
+function rawMicrophone(root: string, seconds: number, voice: boolean): string {
+  const samples = new Int16Array(seconds * 16_000);
+  for (let index = 0; index < samples.length; index++) {
+    const room = (index * 7_919) % 7 - 3;
+    const spoken = voice && index % 16_000 < 8_000 ? 200 * Math.sin(2 * Math.PI * 300 * index / 16_000) : 0;
+    samples[index] = voice ? Math.round(room + spoken) : Math.max(-2, Math.min(2, room));
+  }
+  const path = join(root, `${voice ? 'quiet' : 'silent'}.pcm`);
+  writeFileSync(path, Buffer.from(samples.buffer));
+  return path;
+}
+
+test('a quiet microphone is saved raised and heard as your side; a dead one is saved as sent, and judged by what it sent', async () => {
+  const libraryDir = mkdtempSync(join(tmpdir(), 'seashell-quiet-microphone-'));
+  roots.push(libraryDir);
+  for (const voice of [true, false]) {
+    const sent = rawMicrophone(libraryDir, 3, voice);
+    const handle = startDurableLiveCapture({
+      libraryDir, sessionId: voice ? 'quiet-microphone' : 'dead-microphone', systemAudio: false, chunkMilliseconds: 1_000,
+      microphoneStarter: (options) => startMicrophoneCapture({ ...options, maxRestarts: 0, command: process.execPath,
+        commandArgs: ['-e', `process.stdout.write(require('fs').readFileSync(${JSON.stringify(sent)})); setInterval(() => {}, 1000)`] }),
+    });
+    const deadline = Date.now() + 5_000;
+    while (handle.store.manifest.chunks.length < 3 && Date.now() < deadline) await Bun.sleep(10);
+    const manifest = await handle.stop();
+    const manifestPath = join(libraryDir, '_Capture', manifest.sessionId, 'manifest.json');
+    const chunks = manifest.chunks.filter(chunk => chunk.trackId === 'microphone');
+    expect(chunks).toHaveLength(3);
+    const health = readCaptureHealth(join(libraryDir, '_Capture', manifest.sessionId));
+    for (const chunk of chunks) {
+      const saved = readVerifiedCaptureChunk(manifestPath, chunk).subarray(44);
+      let peak = 0;
+      for (let offset = 0; offset < saved.length; offset += 2) peak = Math.max(peak, Math.abs(saved.readInt16LE(offset)));
+      if (voice) {
+        // Raised by 30 dB: the voice saved near -14 dBFS, heard, and the raising kept with the chunk.
+        expect(chunk.gainDb).toBe(30);
+        expect(chunk.audible).toBe(true);
+        expect(peak).toBeGreaterThan(200 * 30);
+      } else {
+        expect(chunk.gainDb).toBeUndefined();
+        expect(chunk.audible).toBe(false);
+        expect(peak).toBeLessThanOrEqual(2);
+      }
+    }
+    // Health saw what the microphone sent: a quiet one is no problem, and is heard; a dead one is never heard.
+    expect(health?.microphone.warnings.filter(warning => warning.kind === 'quiet')).toEqual([]);
+    expect(health?.microphone.lastSignalAtUnixMs !== undefined).toBe(voice);
+    expect(health?.coverage?.yourSideAudibleSeconds).toBe(voice ? 3 : 0);
+  }
+});
+
 const videoRequest: VideoCaptureRequest = { target: { kind: 'window', bundleIds: ['us.zoom.xos'] }, fps: 2, quality: 'medium' };
 
 function microphoneWithOneChunk(sources: string) {

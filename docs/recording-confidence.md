@@ -29,6 +29,30 @@ quieter than a peak of 98. Nonquiet signal detection also cannot establish that
 the intended person's words were recorded. The final transcript and, when
 necessary, retained audio remain the evidence to review.
 
+A quiet microphone is raised before anything hears it. In a call, the call
+app's voice processing switches a Mac's built-in microphone to its raw capsules
+(Core Audio logs its client description changing to `Mode: 1`, and its one
+processed channel becomes three), and Seashell records what it sends: a voice
+peaking at a few hundred of 32,768 over a room near -80 dBFS, tens of dB under
+the same microphone outside a call. So each input, as it opens, is raised by at
+most 30 dB: its room to at most -50 dBFS, the loud tenth of its voice to
+-12 dBFS, never lowered, and never past -1 dBFS (a short dip around anything
+louder). The room and voice are long estimates that only sound moves, so the
+gain holds through pauses and listening, and each 10 s chunk is weighed whole
+before it is raised. The saved audio and live text get the raised audio; no
+judgement uses its level, since raising makes the room loud too. Health judges
+what the microphone sent, and a microphone that is silent or faint by those
+rules is never raised. A chunk goes to live text and counts toward coverage
+when its sound passed the audible check as sent, as before, or a voice stood
+out from the room in it: two 20 ms windows in a row 12 dB over the room's
+quietest tenth, each with a sample of 32 or more as sent. So a raised room alone
+is never transcribed. The quiet boost live text and the final pass give quiet
+audio adds only what the recorder left of its 32×, so raised audio reaches the
+phantom check and speech packing no louder than quiet audio always did. Each
+raised chunk keeps how far it was raised, at most, as `gainDb` in the capture
+manifest (src/microphone-gain.ts). `scripts/replay-mic-gain.ts` replays a saved
+meeting's microphone both ways and prints numbers only.
+
 The microphone records the input the call app records from, when one reading
 of the meeting signals names exactly one device for the call's processes
 (Safari's is `com.apple.WebKit.GPU`) and it is not the default input; on any

@@ -17,7 +17,8 @@ export interface BackgroundLiveTranscriptStatus {
   readonly queueDepth: number;
 }
 export interface BackgroundDraftTranscriber {
-  transcribe(path: string, signal: AbortSignal): Promise<string>;
+  /** `raisedDb`: how far the recorder already raised a quiet microphone's chunk (LiveAsrJob). */
+  transcribe(path: string, signal: AbortSignal, raisedDb?: number): Promise<string>;
   /** Must terminate only resources owned by this transcriber, with a bounded wait. */
   stop(): Promise<void>;
 }
@@ -111,10 +112,10 @@ export function startBackgroundLiveTranscript(options: BackgroundLiveTranscriptO
   const latestSequence = { microphone: 0, 'system-audio': 0 };
   const scheduler = new LiveAsrScheduler({
     maxPending,
-    transcribe: (path, signal) => {
+    transcribe: (path, signal, raisedDb) => {
       if (closed || limited || paused || signal.aborted) return Promise.resolve('');
       transcriber ??= (options.dependencies?.createTranscriber ?? (() => createLocalTranscriber(options.engineIdleMs)))();
-      return transcriber.transcribe(path, signal);
+      return transcriber.transcribe(path, signal, raisedDb);
     },
     onDepth: () => report(),
   });
@@ -229,6 +230,7 @@ export function startBackgroundLiveTranscript(options: BackgroundLiveTranscriptO
       void scheduler.enqueue({
         id: chunk.id, audioFile: chunk.path, start: chunk.startMs / 1000, end: chunk.endMs / 1000,
         speaker: chunk.trackId === 'microphone' ? 'LOCAL' : 'SYSTEM', sessionGeneration: 1,
+        ...(chunk.gainDb === undefined ? {} : { raisedDb: chunk.gainDb }),
       }).then(result => {
         waitingSince.delete(chunk.id);
         if (result.status === 'superseded') skippedAt.push(now().getTime());

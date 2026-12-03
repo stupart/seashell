@@ -156,7 +156,7 @@ export function mergeMeetingFragments(libraryDir: string, ids: readonly string[]
       store.commitChunk({
         sourcePath: staged, trackId: chunk.trackId,
         startSeconds: (offsetMs + chunk.startMs) / 1_000, endSeconds: (offsetMs + chunk.endMs) / 1_000,
-        audible: chunk.audible, ...(chunk.clock ? { clock: chunk.clock } : {}),
+        audible: chunk.audible, ...(chunk.gainDb === undefined ? {} : { gainDb: chunk.gainDb }), ...(chunk.clock ? { clock: chunk.clock } : {}),
       });
     }
     for (const gap of fragment.manifest.discontinuities) {

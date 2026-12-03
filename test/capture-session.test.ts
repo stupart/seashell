@@ -96,6 +96,33 @@ test('capture recovery replays a committed journal entry missing from a stale pr
   expect(loadCaptureSession(store.manifestPath).chunks).toHaveLength(1);
 });
 
+test('a chunk keeps how far a quiet microphone was raised, through the journal too, and a damaged record is refused', async () => {
+  const libraryDir = mkdtempSync(join(tmpdir(), 'seashell-capture-gain-'));
+  const sourceDir = mkdtempSync(join(tmpdir(), 'seashell-source-gain-'));
+  try {
+    const store = new CaptureSessionStore({ libraryDir, sessionId: 'raised', startedAtUnixMs: 1 });
+    const staleProjection = readFileSync(store.manifestPath, 'utf8');
+    await store.commitChunkAsync({ sourcePath: fixtureWav(sourceDir, 'one.wav'), trackId: 'microphone',
+      startSeconds: 0, endSeconds: 1, audible: true, gainDb: 29.5 });
+    store.commitChunk({ sourcePath: fixtureWav(sourceDir, 'two.wav'), trackId: 'microphone',
+      startSeconds: 1, endSeconds: 2, audible: true });
+    expect(loadCaptureSession(store.manifestPath).chunks.map(chunk => chunk.gainDb)).toEqual([29.5, undefined]);
+    const projection = readFileSync(store.manifestPath, 'utf8');
+    // Rebuilt from the journal alone.
+    writeFileSync(store.manifestPath, staleProjection);
+    expect(loadCaptureSession(store.manifestPath).chunks.map(chunk => chunk.gainDb)).toEqual([29.5, undefined]);
+    for (const gainDb of [-3, 0, 'loud']) {
+      const manifest = JSON.parse(projection);
+      manifest.chunks[0].gainDb = gainDb;
+      writeFileSync(store.manifestPath, JSON.stringify(manifest));
+      expect(() => loadCaptureSession(store.manifestPath)).toThrow('invalid chunk');
+    }
+  } finally {
+    rmSync(libraryDir, { recursive: true, force: true });
+    rmSync(sourceDir, { recursive: true, force: true });
+  }
+});
+
 test('async capture commits serialize journal order and preserve clock/gap evidence', async () => {
   const libraryDir = mkdtempSync(join(tmpdir(), 'seashell-capture-async-'));
   const sourceDir = mkdtempSync(join(tmpdir(), 'seashell-source-async-'));

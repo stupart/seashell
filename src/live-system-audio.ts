@@ -439,6 +439,8 @@ export interface PcmSignalLevel {
   readonly peak: number;
   readonly rms: number;
   readonly rmsDbfs: number;
+  /** The microphone only: a voice, or a sound as loud as one, stands out from its room (microphone-gain.ts). */
+  readonly voiced?: boolean;
 }
 
 export function pcmS16leSignalLevel(pcm: Uint8Array): PcmSignalLevel {
@@ -472,9 +474,14 @@ export function hasAudiblePcmSignal(pcm: Uint8Array): boolean {
   return false;
 }
 
-/** Modest gain for quiet ASR copies; durable capture audio remains untouched. */
-export function quietAudioGain(peak: number): number {
-  return peak > 0 && peak < 4096 ? Math.min(32, 8192 / peak) : 1;
+/**
+ * Modest gain for quiet ASR copies: up to 32× in all, counting `raisedDb`, how
+ * far the recorder already raised a quiet microphone as it saved it
+ * (microphone-gain.ts). So raised audio is never raised past what quiet audio
+ * always was, and its room never louder.
+ */
+export function quietAudioGain(peak: number, raisedDb = 0): number {
+  return peak > 0 && peak < 4096 ? Math.max(1, Math.min(32 / 10 ** (raisedDb / 20), 8192 / peak)) : 1;
 }
 
 export function amplifyPcm(pcm: Buffer, gain: number): Buffer {
@@ -487,8 +494,8 @@ export function amplifyPcm(pcm: Buffer, gain: number): Buffer {
   return output;
 }
 
-/** Live chunks use our fixed mono, 16-bit WAV header. Leave other formats alone. */
-export function normalizeQuietCaptureWav(wav: Buffer): Buffer {
+/** Live chunks use our fixed mono, 16-bit WAV header. Leave other formats alone. `raisedDb`: see quietAudioGain. */
+export function normalizeQuietCaptureWav(wav: Buffer, raisedDb = 0): Buffer {
   if (wav.length < 44 || wav.toString('ascii', 0, 4) !== 'RIFF' ||
       wav.toString('ascii', 8, 12) !== 'WAVE' || wav.toString('ascii', 12, 16) !== 'fmt ' ||
       wav.readUInt32LE(16) !== 16 || wav.readUInt16LE(20) !== 1 ||
@@ -496,7 +503,7 @@ export function normalizeQuietCaptureWav(wav: Buffer): Buffer {
       wav.toString('ascii', 36, 40) !== 'data' || wav.readUInt32LE(40) !== wav.length - 44 ||
       wav.length % 2 !== 0) return wav;
   const pcm = wav.subarray(44);
-  const gain = quietAudioGain(pcmS16leSignalLevel(pcm).peak);
+  const gain = quietAudioGain(pcmS16leSignalLevel(pcm).peak, raisedDb);
   return gain === 1 ? wav : Buffer.concat([wav.subarray(0, 44), amplifyPcm(pcm, gain)]);
 }
 

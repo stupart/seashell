@@ -29,6 +29,8 @@ export interface LiveAsrJob {
   readonly end: number;
   readonly speaker: 'LOCAL' | 'SYSTEM';
   readonly sessionGeneration: number;
+  /** How far the recorder already raised this chunk (CaptureChunk.gainDb): its quiet boost adds only the rest. */
+  readonly raisedDb?: number;
 }
 
 export type LiveAsrResult =
@@ -103,7 +105,7 @@ export class OwnedWhisperServer {
     this.forceCpu = !transcriptionUsesGpu();
   }
 
-  async transcribe(audioFile: string, signal?: AbortSignal): Promise<string> {
+  async transcribe(audioFile: string, signal?: AbortSignal, raisedDb?: number): Promise<string> {
     await this.ensureStarted();
     const servingChild = this.child;
     if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -111,7 +113,7 @@ export class OwnedWhisperServer {
     this.activeRequests += 1;
     try {
       const form = new FormData();
-      form.set('file', new Blob([normalizeQuietCaptureWav(await readFile(audioFile))], { type: 'audio/wav' }), 'chunk.wav');
+      form.set('file', new Blob([normalizeQuietCaptureWav(await readFile(audioFile), raisedDb)], { type: 'audio/wav' }), 'chunk.wav');
       form.set('language', 'en');
       form.set('response_format', 'verbose_json');
       form.set('temperature', '0.0');
@@ -133,7 +135,7 @@ export class OwnedWhisperServer {
       if (!signal?.aborted && !this.profile.disableGpu && !this.forceCpu && crashed) {
         this.forceCpu = true;
         await this.stop();
-        return await this.transcribe(audioFile, signal);
+        return await this.transcribe(audioFile, signal, raisedDb);
       }
       throw error;
     } finally {
@@ -239,7 +241,7 @@ export class OwnedWhisperServer {
 export interface LiveAsrSchedulerOptions {
   readonly maxPending?: number;
   readonly maxConcurrent?: number;
-  readonly transcribe: (audioFile: string, signal: AbortSignal) => Promise<string>;
+  readonly transcribe: (audioFile: string, signal: AbortSignal, raisedDb?: number) => Promise<string>;
   readonly onDepth?: (depth: number) => void;
 }
 
@@ -336,7 +338,7 @@ export class LiveAsrScheduler {
     this.changed();
     const started = Date.now();
     try {
-      const text = await this.options.transcribe(entry.job.audioFile, controller.signal);
+      const text = await this.options.transcribe(entry.job.audioFile, controller.signal, entry.job.raisedDb);
       entry.resolve({ status: 'completed', text, latencyMs: Date.now() - started });
     } catch (error) {
       if (controller.signal.aborted) {

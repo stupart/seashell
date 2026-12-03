@@ -247,3 +247,31 @@ test('a recorder that fails on the input it was asked for retries on the default
     expect(refusedFallbacks).toBe(0);
   } finally { refused.stop(); await refused.done; }
 });
+
+test('a quiet microphone\'s raised room is never sent to live text, and its levels say voiced only while a voice stands out', async () => {
+  // Made-up: a voice peaking at 200 in syllables for a second, then three seconds of a room within ±3, written a tenth of a second at a time.
+  const levels: PcmSignalLevel[] = [];
+  const chunks: Array<{ audible: boolean; gainDb?: number; peak: number }> = [];
+  const capture = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(),
+    command: process.execPath, commandArgs: ['-e', `
+const samples=new Int16Array(64000);for(let i=0;i<samples.length;i++){samples[i]=(i*7919)%7-3+(i<16000&&i%4000<2000?Math.round(200*Math.sin(2*Math.PI*300*i/16000)):0)}
+const bytes=Buffer.from(samples.buffer);let at=0;
+const timer=setInterval(()=>{process.stdout.write(bytes.subarray(at,at+3200));at+=3200;if(at>=bytes.length)clearInterval(timer)},100);
+setInterval(()=>{},1000);
+`], maxRestarts: 0, stalledTimeoutMs: 3000, chunkMilliseconds: 1_000, minimumChunkMilliseconds: 500,
+    onState: () => {}, onLevel: (level) => levels.push(level),
+    onChunk: (chunk) => { chunks.push({ audible: chunk.audible, ...(chunk.gainDb === undefined ? {} : { gainDb: chunk.gainDb }), peak: chunk.level.peak }); rmSync(chunk.path); },
+  });
+  try {
+    const deadline = Date.now() + 10_000;
+    while (chunks.length < 4 && Date.now() < deadline) await Bun.sleep(20);
+  } finally { capture.stop(); await capture.done; }
+  // The voice was raised and sent; the room after it was raised too, and never sent.
+  expect(chunks.slice(0, 4).map((chunk) => [chunk.audible, chunk.gainDb])).toEqual([[true, 30], [false, 30], [false, 30], [false, 30]]);
+  // What the microphone sent stays its level, for health.
+  expect(chunks.every((chunk) => chunk.peak <= 203)).toBe(true);
+  // Levels: voiced while the voice lasted (the first second), not for the room after it.
+  expect(levels.some((level) => level.voiced === true && level.peak > 100)).toBe(true);
+  expect(levels.filter((level) => level.peak <= 3).every((level) => level.voiced === false)).toBe(true);
+  expect(levels.filter((level) => level.peak <= 3).length).toBeGreaterThanOrEqual(3);
+}, 15_000);

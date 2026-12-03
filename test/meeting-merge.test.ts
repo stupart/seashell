@@ -22,7 +22,9 @@ function piece(root: string, id: string, startedAtUnixMs: number, room: string, 
   for (const [trackId, sequence] of [['microphone', 1], ['system-audio', 1], ['system-audio', 2]] as const) {
     const source = join(root, `${id}-${trackId}-${sequence}.wav`);
     writeFileSync(source, pcmS16leToWav(Buffer.alloc(16_000 * 2, sequence)));
-    store.commitChunk({ sourcePath: source, trackId, startSeconds: sequence - 1, endSeconds: sequence, audible: true });
+    // The microphone was quiet, and raised: that stays with its audio.
+    store.commitChunk({ sourcePath: source, trackId, startSeconds: sequence - 1, endSeconds: sequence, audible: true,
+      ...(trackId === 'microphone' ? { gainDb: 24.5 } : {}) });
   }
   writeFileSync(join(store.root, 'meet-speakers.jsonl'), [
     JSON.stringify({ version: 1, sessionId: id, origin: startedAtUnixMs }),
@@ -62,6 +64,7 @@ test('split pieces of one call become one entry on one timeline', () => {
   expect(manifest.status).toBe('completed');
   expect(manifest.chunks.filter(chunk => chunk.trackId === 'system-audio').map(chunk => [chunk.sequence, chunk.startMs]))
     .toEqual([[1, 0], [2, 1_000], [3, 255_000], [4, 256_000]]);
+  expect(manifest.chunks.map(chunk => chunk.gainDb)).toEqual([24.5, undefined, undefined, 24.5, undefined, undefined]);
   // The finalizer can rebuild one continuous track for later speaker passes.
   const track = assembleCaptureTrack(manifestPath, manifest, 'system-audio')!;
   expect(Bun.file(track).size).toBe(44 + 257 * 16_000 * 2);

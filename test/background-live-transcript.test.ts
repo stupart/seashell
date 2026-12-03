@@ -231,3 +231,15 @@ test('a chunk waiting over 30 s for its draft says live text is behind', async (
   now += 30_001;
   expect(worker.behind).toBe(true);
 });
+
+test('a chunk the recorder raised tells live text how far, so its quiet boost adds only the rest', async () => {
+  const f = fixture();
+  const raised: Array<number | undefined> = [];
+  const worker = f.worker({ transcribe: async (_path, _signal, raisedDb) => { raised.push(raisedDb); return 'Yes.'; }, stop: idleStop });
+  const path = join(f.root, 'raised.wav');
+  writeFileSync(path, pcmS16leToWav(Buffer.alloc(3200, 4)));
+  worker.enqueue(f.store.commitChunk({ sourcePath: path, trackId: 'microphone', startSeconds: 0, endSeconds: 10, audible: true, gainDb: 30 }));
+  worker.enqueue(f.chunk('system-audio', 0));
+  await until(() => raised.length === 2);
+  expect(raised).toEqual([30, undefined]);
+});

@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from 'child_process';
 import { existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { HEARD_CLEARLY_PEAK } from './capture-health.ts';
+import { MicrophoneGain, VOICE_ABOVE_ROOM_DB } from './microphone-gain.ts';
 import { onChildSettled, stopAudioHelper } from './process-lifecycle.ts';
 import { StallClock } from './stall-clock.ts';
 import { helperProtocolAtLeast, MICROPHONE_RUNTIME_HELPER, prepareMicrophoneRuntimeHelper } from './runtime-host.ts';
@@ -25,8 +27,16 @@ export interface MicrophoneChunk {
   readonly endSeconds: number;
   readonly sequence: number;
   readonly source: 'microphone';
+  /**
+   * Worth live text, and counted as your side: judged on what the microphone sent, never on
+   * the raised audio, whose room would pass any fixed level. Its sound passed the audible check
+   * as sent, as before the recorder raised anything, or a voice stood out from its room (voiced).
+   */
   readonly audible: boolean;
+  /** What the microphone sent, before any raising: its health is judged by this (capture-health.ts). */
   readonly level: PcmSignalLevel;
+  /** The most the saved audio was raised, in dB; absent when it is as the microphone sent it. */
+  readonly gainDb?: number;
   readonly clock: LiveCaptureClock;
 }
 
@@ -50,7 +60,8 @@ export interface StartMicrophoneOptions {
   readonly onChunk: (chunk: MicrophoneChunk) => void;
   readonly onState: (update: MicrophoneStateUpdate) => void;
   /** About twice a second: the loudest sample and energy of everything heard since the last, so
-   * nothing between two levels goes unseen (capture-health.ts judges the microphone by them). */
+   * nothing between two levels goes unseen (capture-health.ts judges the microphone by them), as
+   * sent, and whether a voice stood out from the room in it (voiced). */
   readonly onLevel?: (level: PcmSignalLevel) => void;
   /** Each attempt's input, once its first samples arrive. */
   readonly onOpened?: (opened: AudioSourceOpened) => void;
@@ -219,6 +230,8 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
     options.chunkMilliseconds ?? LIVE_CAPTURE_CHUNK_MILLISECONDS,
   );
   const minimumChunkMilliseconds = options.minimumChunkMilliseconds ?? 500;
+  /** Each input is weighed afresh: a restart may be another device. */
+  const gain = new MicrophoneGain(LIVE_CAPTURE_SAMPLE_RATE);
   const captureStartedAtUnixMs = Date.now();
   let clock: LiveCaptureClock | undefined;
   let requestedStop = false;
@@ -227,12 +240,21 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
   let lastLevelUpdate = 0;
   /** What arrived since the last level: its loudest sample and energy. */
   let heardPeak = 0, heardSquares = 0, heardSamples = 0;
+  /** Until the first chunk is weighed (roomKnown), the room is the quietest tenth of the 20 ms windows heard so far. */
+  let roomKnown = false;
+  const earlyRoom: number[] = [];
+  let windowSquares = 0, windowSamples = 0;
   /** The first byte of a sample the last data ended part-way through; the next opens with its second. */
   let splitByte: number | undefined;
   const hear = (sample: number) => {
     heardPeak = Math.max(heardPeak, Math.abs(sample));
     heardSquares += sample * sample;
     heardSamples += 1;
+    if (roomKnown) return;
+    windowSquares += sample * sample;
+    if (++windowSamples < LIVE_CAPTURE_SAMPLE_RATE / 50) return;
+    earlyRoom.push(Math.sqrt(windowSquares / windowSamples));
+    windowSquares = 0; windowSamples = 0;
   };
   let failure: string | undefined;
   let failureReason: MicrophoneAttemptDiagnostic['reason'] = 'process-exit';
@@ -287,8 +309,10 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
     const startSeconds = (originOffset + chunk.startFrame * 1_000 / LIVE_CAPTURE_SAMPLE_RATE) / 1_000;
     const endSeconds = (originOffset + chunk.endFrame * 1_000 / LIVE_CAPTURE_SAMPLE_RATE) / 1_000;
     const level = pcmS16leSignalLevel(chunk.pcm);
-    const audible = hasAudiblePcmSignal(chunk.pcm);
-    const path = writeLivePcmChunk(chunk, 'microphone');
+    const raised = gain.raise(chunk.pcm);
+    roomKnown = true;
+    const audible = hasAudiblePcmSignal(chunk.pcm) || raised.voiced;
+    const path = writeLivePcmChunk({ ...chunk, pcm: raised.pcm }, 'microphone');
     try {
       options.onChunk(Object.freeze({
         path,
@@ -298,6 +322,7 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
         source: 'microphone' as const,
         audible,
         level,
+        ...(raised.gainDb > 0 ? { gainDb: raised.gainDb } : {}),
         clock,
       }));
     } catch (error) {
@@ -356,7 +381,10 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
       if (!paused && now - lastLevelUpdate >= 500 && heardSamples > 0) {
         lastLevelUpdate = now;
         const rms = Math.sqrt(heardSquares / heardSamples);
-        options.onLevel(Object.freeze({ peak: heardPeak, rms, rmsDbfs: rms === 0 ? Number.NEGATIVE_INFINITY : 20 * Math.log10(rms / 32_768) }));
+        const early = earlyRoom.toSorted((left, right) => left - right);
+        const room = (roomKnown ? gain.room : undefined) ?? early[Math.floor(early.length / 10)] ?? 0;
+        const voiced = heardPeak >= HEARD_CLEARLY_PEAK && rms >= room * 10 ** (VOICE_ABOVE_ROOM_DB / 20);
+        options.onLevel(Object.freeze({ peak: heardPeak, rms, rmsDbfs: rms === 0 ? Number.NEGATIVE_INFINITY : 20 * Math.log10(rms / 32_768), voiced }));
         heardPeak = 0; heardSquares = 0; heardSamples = 0;
       }
     }
