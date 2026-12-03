@@ -71,8 +71,10 @@ const until = async (condition: () => boolean, message: string) => {
 try {
   await until(() => screen().includes('Live text paused') && screen().includes('Line 7 of the pilot call.'), 'the recording opens with its title saying live text paused');
   await until(() => flat().includes(LIVE_TEXT_PAUSED), 'the transcript\'s last row says why the words stopped');
-  // Nothing fixes it but time: no key leads the key bar as its fix.
-  assert(keyBar().startsWith('space stop'), `the key bar leads with what it always does\n${keyBar()}`);
+  // Nothing fixes it but time: no key leads the key bar as its fix. Space still stops it, as the title line's end says
+  // where there is room beside the warning and the call's title.
+  assert(keyBar().startsWith('a catch up'), `the key bar leads with what it always does\n${keyBar()}`);
+  if (columns >= 72) assert(screen().split('\n')[0]!.trimEnd().endsWith('space stop'), `the title line says Space stops the recording\n${screen()}`);
   await type('i');
   await until(() => screen().includes('Audio help') && flat().includes(LIVE_TEXT_PAUSED), 'audio help opens on what the title says');
   await type('\x1b');

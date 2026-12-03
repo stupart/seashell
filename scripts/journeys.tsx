@@ -83,6 +83,8 @@ interface Journey {
   config?: object;
   /** The AI engine is older than this Seashell: it cannot read your notes, write briefs or follow-ups. */
   oldEngine?: boolean;
+  /** Where an older window was when it stepped aside for this one, as the launcher hands it over. */
+  resume?: object;
   narrow?: boolean;
   steps: Step[];
 }
@@ -151,10 +153,11 @@ export const JOURNEYS: Journey[] = [
       { title: 'Meeting opened', press: [ENTER], keys: 'Enter', until: '1 Notes', note: 'Which tab do I land on?' },
       { title: 'Notes', press: ['1'], keys: '1' },
       { title: 'Insights', press: ['\x1b[6~'], keys: 'Page Down', until: 'Insights', note: 'What the extractors found, under the notes.' },
-      { title: 'Transcript', press: ['2'], keys: '2' },
-      { title: 'Chat', press: ['3'], keys: '3' },
+      { title: 'Transcript', press: [RIGHT], keys: '→', note: '←→ step through the tabs, as 1 2 3 choose them.' },
+      { title: 'Chat', press: [RIGHT], keys: '→' },
+      { title: 'The last tab', press: [RIGHT], keys: '→', note: 'The tabs stop at either end.' },
       { title: 'Asking a question', press: ['a'], keys: 'a', note: 'Typing a question about the meeting.' },
-      { title: 'Question typed', press: [...'What did we promise Acme?'], keys: 'What did we promise Acme?' },
+      { title: 'Question typed', press: [...'What did we promise Acme?', LEFT], keys: 'What did we promise Acme? ←', note: 'While typing, ←→ leave the tabs alone.' },
       { title: 'Cancelled', press: [ESC], keys: 'Esc' },
       { title: 'Notes setup', press: ['1', 'g'], keys: '1 g', until: 'Notes setup', note: 'Template, a note to the AI, and whether AI may see it. Enter rewrites.' },
       { title: 'Back', press: [ESC], keys: 'Esc', note: 'Nothing changed, so nothing to say.' },
@@ -180,14 +183,16 @@ export const JOURNEYS: Journey[] = [
     machine: 'ready', library: 'demo', narrow: true,
     steps: [
       { title: 'History', history: true, until: 'Acme' },
-      { title: 'Meeting transcript', press: [ENTER, '2'], keys: 'Enter 2', until: 'Speaker 1' },
-      { title: 'Picking a speaker', press: ['r'], keys: 'r', until: 'Name a speaker', note: 'Who can be named? Priya was suggested from a voice named before.' },
-      { title: 'Chose one', press: [ENTER], keys: 'Enter' },
-      { title: 'Name typed', press: [...'Dana'], keys: 'Dana' },
-      { title: 'Saved', press: [ENTER], keys: 'Enter' },
-      { title: 'A suggested name', press: ['r'], keys: 'r', until: 'y keep', note: 'The list opens on the suggestion still to check.' },
+      { title: 'Meeting transcript', press: [ENTER, '2'], keys: 'Enter 2', until: 'voice unnamed',
+        note: 'One voice that spoke at length has no name: one quiet line says so, until it does.' },
+      { title: 'Picking a speaker', press: ['r'], keys: 'r', until: 'Name a speaker',
+        note: 'Who can be named? Priya was suggested from a voice named before; the invite\'s people are a number each.' },
+      { title: 'From the invite', press: ['1'], keys: '1', until: 'is now Dana Whitfield', note: 'One key names the voice, and Seashell knows it next time.' },
+      { title: 'A suggested name', press: [DOWN], keys: '↓', until: 'y keep', note: 'Priya, suggested from her voice, is a key from kept.' },
       { title: 'Suggestion kept', press: ['y'], keys: 'y', note: 'Keeping it also teaches Seashell the voice.' },
-      { title: 'Hide speakers', press: [ESC, 's'], keys: 'Esc s', note: 'Toggle.' },
+      { title: 'Typing a name instead', press: [UP, ENTER, ...'Dana W'], keys: '↑ Enter Dana W', until: 'Name for', note: 'Enter still takes any name.' },
+      { title: 'Everyone named', press: [ESC], keys: 'Esc', note: 'The line over the transcript is gone.' },
+      { title: 'Hide speakers', press: ['s'], keys: 's', note: 'Toggle.' },
       { title: 'Show speakers again, hide times', press: ['s', 't'], keys: 's t' },
       { title: 'Speaker settings', press: ['t', ',', ...Array(7).fill(DOWN), ENTER], narrowPress: [ENTER], keys: 't , ↓ × 7 Enter',
         until: 'Speaker setup', note: 'From its row in Settings.' },
@@ -227,6 +232,30 @@ export const JOURNEYS: Journey[] = [
       { title: 'Tried Space', press: [' '], keys: 'Space' },
       { title: 'Tried Enter', press: [ENTER], keys: 'Enter' },
       { title: 'With video', press: ['V'], keys: 'Shift-V', until: 'with video', note: 'Space stays audio only; V films the call, or the screen.' },
+    ],
+  },
+  {
+    id: 'record-anywhere', title: 'Record and stop from any screen', who: 'Someone reading notes who wants to record a conversation now, then stop it.',
+    machine: 'ready', library: 'demo', narrow: true,
+    steps: [
+      { title: 'Reading notes', until: '1 Notes', note: 'The title line\'s right end says what Space does, on every screen.' },
+      { title: 'Space, from the notes', press: [' '], keys: 'Space', until: 'Starting a recording', note: 'The background recorder starts it.' },
+      { title: 'Recording', world: ({ library, background }) => liveMeeting(library, background), until: 'Recording',
+        note: 'The call opens. Its title says the recording, so the end of the line says only the key.' },
+      { title: 'Another meeting, while it records', press: ['h', DOWN, ENTER], keys: 'h ↓ Enter', until: 'go to the call',
+        note: 'Elsewhere, the recording keeps its clock at the end of the line, with the key that stops it.' },
+      { title: 'Space asks first', press: [' '], keys: 'Space', until: 'keep recording', note: 'While it asks, the end of the line says only the recording.' },
+      { title: 'Kept recording', press: ['n'], keys: 'n' },
+      { title: 'Over a sheet', press: ['?'], keys: '?', until: 'Keys', note: 'A sheet has its own keys: the recording is said, Space is not.' },
+    ],
+  },
+  {
+    id: 'updated', title: 'After an update', who: 'Someone whose Seashell window updated itself while they were away from it.',
+    machine: 'ready', library: 'demo', narrow: true, resume: { meetingId: 'demo-acme', tab: 'transcript', from: '1.1.0-rc36' },
+    steps: [
+      { title: 'Reopened where it was', until: 'Updated to',
+        note: 'Homebrew installed a newer Seashell; once idle, the window moved onto it and reopened on the same meeting and tab.' },
+      { title: 'The next key', press: [DOWN], keys: '↓', note: 'The notice goes with the next key, as every notice does.' },
     ],
   },
   {
@@ -555,7 +584,7 @@ async function seed(library: string): Promise<void> {
   add('demo-board', 'Board prep', 120, true);
 }
 
-/** The folders beside the library: an edited prompt, two extractors (one broken), an automation and its runs, two voices. */
+/** The folders beside the library: an edited prompt, two extractors (one broken), an automation and its runs, two voices, and a meeting's voices. */
 async function seedFiles(root: string, library: string): Promise<void> {
   const { ensurePromptsDirectory, writePrompt } = await import('../src/prompts.ts');
   ensurePromptsDirectory(library);
@@ -577,6 +606,11 @@ async function seedFiles(root: string, library: string): Promise<void> {
     { at: at(3), automation: 'Post to the CRM', hash: 'b', meetingId: 'demo-acme', trigger: 'meeting-ready', status: 'failed',
       actions: [{ kind: 'webhook', target: 'https://crm.example.com/hooks/meetings', status: 'failed', detail: 'the server failed (502)' }] },
   ].map((run) => JSON.stringify(run)).join('\n') + '\n');
+  // The Acme call's voices, kept to be named, so naming Speaker 1 teaches Seashell the voice.
+  const kept = join(root, 'Voices', 'meetings');
+  mkdirSync(kept, { recursive: true });
+  writeFileSync(join(kept, 'demo-acme.json'), JSON.stringify({ version: 1, transcriptId: 'demo-acme', savedAt: at(3), voices: {
+    REMOTE_00: { embedding: [0.2, 0.1, 0.3], seconds: 40, spans: [[0, 260]] } } }));
   for (const [name, meetings] of [['Dana Whitfield', 4], ['Priya', 1]] as const) {
     const key = createHash('sha256').update(name.toLocaleLowerCase('en-US')).digest('hex').slice(0, 24);
     const people = join(root, 'Voices', 'people');
@@ -797,6 +831,8 @@ async function runJourney(journey: Journey, size: { columns: number; rows: numbe
   process.env.SEASHELL_RUNTIME_DIR = join(root, 'Runtime');
   if (journey.standalone) process.env.SEASHELL_DISABLE_LISTENER = '1';
   else delete process.env.SEASHELL_DISABLE_LISTENER;
+  if (journey.resume) process.env.SEASHELL_RESUME = JSON.stringify(journey.resume);
+  else delete process.env.SEASHELL_RESUME;
   const config = journey.config ?? (journey.standalone ? { meeting: { automation: { enabled: false } } }
     : journey.machine === 'fresh' ? {} : { meeting: { speakerBrowser: 'auto', backend: 'claude-code', model: 'sonnet' } });
   if (!journey.firstRun) writeFileSync(process.env.SEASHELL_CONFIG, JSON.stringify(config));

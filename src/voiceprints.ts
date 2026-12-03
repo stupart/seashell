@@ -227,6 +227,17 @@ function readMeetingVoices(directory: string, transcriptId: string): MeetingVoic
   }
 }
 
+/** The speakers of a meeting whose voice is kept, waiting to be named: naming one of them teaches Seashell the voice. */
+export function teachableVoices(transcriptId: string, env: NodeJS.ProcessEnv = process.env): Set<string> {
+  try {
+    const voices = readMeetingVoices(voicesDirectory(env), transcriptId)?.voices ?? {};
+    return new Set(Object.entries(voices).flatMap(([speakerId, voice]) =>
+      validEmbedding(voice?.embedding) && voice.seconds >= MIN_VOICE_SECONDS ? [speakerId] : []));
+  } catch {
+    return new Set();
+  }
+}
+
 /** How much of the speaker's saved lines fall inside the turns the voice came from. */
 function sameVoice(record: Pick<TranscriptRecord, 'transcript'>, speakerId: string, voice: SpeakerVoice): boolean {
   const lines = record.transcript.filter((segment) => segment.speaker === speakerId && segment.end > segment.start);
