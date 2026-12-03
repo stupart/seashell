@@ -1,5 +1,6 @@
 import wrapAnsi from 'wrap-ansi';
 import { stripVTControlCharacters } from 'util';
+import { attendeeDisplayName, isEmailAddress } from './attendee-names.ts';
 import type { TranscriptLibraryEntry } from './transcript-library.ts';
 
 export interface TuiLayout {
@@ -175,12 +176,14 @@ export function speakerColors(ids: Iterable<string>): Map<string, (typeof SPEAKE
 /**
  * A speaker as the screen names them, and as the meeting AI is told them: "You" for your own
  * microphone, "Speaker 1" for a voice Seashell numbered, never a raw id such as REMOTE_01 or
- * SPEAKER_00, which count from zero. The saved label, which agents and exports read, is left as it is.
+ * SPEAKER_00, which count from zero, and "Dana Whitfield" for a voice named from an invite that gave
+ * only "dana.whitfield@acme.example". The saved label, which agents and exports read, is left as it is.
  */
 export function speakerDisplayName(id: string | undefined, label: string): string {
   if (id === YOUR_SPEAKER_ID && (label === 'Microphone' || label === YOUR_SPEAKER_ID)) return 'You';
   const raw = /^(?:REMOTE_)?(?:SPEAKER|REMOTE)_(\d+)$/u.exec(label);
   if (raw) return `Speaker ${Number(raw[1]) + 1}`;
+  if (isEmailAddress(label)) return attendeeDisplayName({ email: label });
   return label.replace(/^Remote speaker (\d+)$/u, 'Speaker $1');
 }
 
