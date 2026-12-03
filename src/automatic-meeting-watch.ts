@@ -65,7 +65,7 @@ import {
   saveMeetingArtifact,
 } from './meeting-artifact.ts';
 import { enrichMeeting } from './meeting-enrichment.ts';
-import { applySpeakerLabels, EvidenceSpeakerLabeler } from './speaker-labeling.ts';
+import { applySpeakerLabels, EvidenceSpeakerLabeler, inviteeEvidence } from './speaker-labeling.ts';
 import { findTranscriptRecord, saveTranscriptRecord } from './transcript-library.ts';
 import type { TranscriptRecord } from './transcript-types.ts';
 import {
@@ -1047,8 +1047,8 @@ export class AutomaticMeetingWatchService {
     const routing = this.#config.transcription ?? DEFAULT_TRANSCRIPTION_ROUTING;
     const canonical = selectCanonicalTranscriptionRoute(routing);
     const cloud = routing.cloud;
-    // Invitees cap how many voices there are, so only an event proven to be this
-    // call may: none (not meeting.json's nearest event) when it is not.
+    // Invitees cap how many voices there are and lend them names, so only an event
+    // proven to be this call may: none (not meeting.json's nearest event) when it is not.
     const proven = calendarEventIsThisCall(candidate, capture.store.manifest.startedAtUnixMs);
     let record: TranscriptRecord = await this.#dependencies.finalizeCapture(capture.manifestPath, {
       title: candidate.title,
@@ -1062,16 +1062,8 @@ export class AutomaticMeetingWatchService {
         },
       } : {}),
     });
-    if (candidate.calendar?.attendees.length) {
-      record = await applySpeakerLabels(record, new EvidenceSpeakerLabeler(), {
-        attendees: candidate.calendar.attendees.map((attendee) => ({
-          name: attendee.name,
-          ...(attendee.email === undefined ? {} : { email: attendee.email }),
-        })),
-        screenshots: [],
-        activeSpeakers: [],
-      }) as TranscriptRecord;
-    }
+    const invitees = proven ? inviteeEvidence(candidate.calendar!.attendees) : undefined;
+    if (invitees) record = await applySpeakerLabels(record, new EvidenceSpeakerLabeler(), invitees) as TranscriptRecord;
     const saved = saveTranscriptRecord(this.#libraryDir, record);
     capture.store.setStatus('completed', 'automatic-meeting-finalized');
     capture.store.attachTo(saved.directory);
