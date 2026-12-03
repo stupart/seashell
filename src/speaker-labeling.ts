@@ -13,6 +13,8 @@ export interface MeetScreenshotEvidence {
 export interface MeetAttendee {
   name: string;
   email?: string;
+  /** The calendar's RSVP ("accepted", "declined"…): someone who declined is never a speaker's name. */
+  response?: string;
 }
 
 /**
@@ -103,22 +105,47 @@ function attendeeAliases(attendees: MeetAttendee[]): Map<string, string> {
     candidates.set(alias, names);
   };
 
+  const coming = new Set<string>();
   for (const attendee of attendees) {
     const name = attendee.name.trim();
     const normalized = normalizedWords(name);
     if (!name || !normalized) continue;
     add(normalized, name);
     add(normalized.split(' ')[0] ?? '', name);
+    if (attendee.response !== 'declined' && !emailAddress(name)) coming.add(name);
   }
 
-  // An invitee with no display name is listed by address. It still makes a
-  // first name it shares ambiguous, but an address is never a speaker's name:
-  // "over to Sam" once labelled the next voice "sam@example.com".
+  // An invitee with no display name is listed by address ("over to Sam" once
+  // named the next voice "sam@example.com"), and one who declined is most
+  // likely not there. Neither is a speaker's name, but both still make a first
+  // name they share ambiguous: dropping someone who declined would hand their
+  // first name to the other invitee if they came anyway.
   return new Map(
     [...candidates]
-      .filter(([, names]) => names.size === 1 && !emailAddress([...names][0]!))
+      .filter(([, names]) => names.size === 1 && coming.has([...names][0]!))
       .map(([alias, names]) => [alias, [...names][0]!] as const),
   );
+}
+
+/**
+ * A calendar event's invitees as EvidenceSpeakerLabeler's evidence, RSVPs
+ * included, or nothing when there is nobody to name. Use it only for an event
+ * proven to be the call (calendarEventIsThisCall in meeting-automation.ts) or
+ * chosen for it by hand: a nearby event's invitees are other people.
+ */
+export function inviteeEvidence(
+  attendees: readonly { name: string; email?: string; response?: string }[],
+): SpeakerLabelingEvidence | undefined {
+  if (!attendees.some((attendee) => attendee.response !== 'declined')) return undefined;
+  return {
+    attendees: attendees.map((attendee) => ({
+      name: attendee.name,
+      ...(attendee.email === undefined ? {} : { email: attendee.email }),
+      ...(attendee.response === undefined ? {} : { response: attendee.response }),
+    })),
+    screenshots: [],
+    activeSpeakers: [],
+  };
 }
 
 function emailAddress(name: string): boolean {
@@ -342,10 +369,15 @@ export function parseSpeakerLabelingEvidence(value: unknown): SpeakerLabelingEvi
     }
     const attendee = raw as Record<string, unknown>;
     const name = (attendee.name as string).trim();
-    if (!name || (attendee.email !== undefined && typeof attendee.email !== 'string')) {
+    if (!name || (attendee.email !== undefined && typeof attendee.email !== 'string') ||
+      (attendee.response !== undefined && typeof attendee.response !== 'string')) {
       throw new Error(`Speaker evidence attendee ${index} is invalid`);
     }
-    return { name, ...(typeof attendee.email === 'string' ? { email: attendee.email } : {}) };
+    return {
+      name,
+      ...(typeof attendee.email === 'string' ? { email: attendee.email } : {}),
+      ...(typeof attendee.response === 'string' ? { response: attendee.response } : {}),
+    };
   });
   const parsedScreenshots = screenshots.map((raw, index): MeetScreenshotEvidence => {
     if (!raw || typeof raw !== 'object') {
