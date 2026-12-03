@@ -14,7 +14,10 @@
  *
  * --whisper also runs the final pass's Whisper on the microphone track, both
  * ways, at background priority: minutes on a busy Mac. Without it, only speech
- * detection runs (seconds).
+ * detection runs (seconds). With it, each pass also counts its final words
+ * (after the phantom check) that no speech region of its own touches, padded by
+ * OUTSIDE_SPEECH_PAD_SECONDS, and how many of those are words Whisper is known
+ * to invent over silence (PHANTOM_WORDS): recovered speech, or phantoms let through.
  *
  * Tools: this checkout's whisper.cpp and models when built, else the installed
  * Seashell's (Homebrew). --speech-tool, --speech-model, --whisper-cli and
@@ -39,6 +42,11 @@ import { coalesceTranscriptSegments } from '../src/transcript-renderer.ts';
 import { transcribeWithTimestamps } from '../src/whisper-timestamps.ts';
 
 const RATE = 16_000;
+/** A word this close to a speech region counts as inside it. */
+const OUTSIDE_SPEECH_PAD_SECONDS = 0.3;
+/** What Whisper invents over silence and quiet noise, word by word ("Thank you.", "Thanks for watching!", "Okay.", "Bye."). */
+const PHANTOM_WORDS = new Set(['thank', 'thanks', 'you', 'okay', 'ok', 'bye', 'goodbye', 'for', 'watching', 'so', 'oh', 'yeah',
+  'um', 'uh', 'hmm', 'mm']);
 const args = process.argv.slice(2);
 const flag = (name: string) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
 const target = args.find((arg, index) => !arg.startsWith('--') && !args[index - 1]?.match(/^--(speech|whisper)-/u));
@@ -179,6 +187,14 @@ try {
         report.words = units.length;
         report.lines = lines.length;
         report.phantomUnitsGated = phantoms;
+        if (regions) {
+          const speech = regions;
+          // Each word as it was kept, judged by its own span; its text is read only to sort it, and never printed.
+          const outside = units.filter((unit) => !speech.some((region) =>
+            unit.start < region.end + OUTSIDE_SPEECH_PAD_SECONDS && Math.max(unit.end, unit.start) > region.start - OUTSIDE_SPEECH_PAD_SECONDS));
+          const phantomLike = outside.filter((unit) => PHANTOM_WORDS.has(unit.text.toLowerCase().replace(/[^\p{L}\p{N}']+/gu, '')));
+          report.wordsOutsideSpeech = { total: outside.length, phantomWords: phantomLike.length, other: outside.length - phantomLike.length };
+        } else report.wordsOutsideSpeech = 'unknown: no speech regions';
       }
     }
     final[name] = report;
