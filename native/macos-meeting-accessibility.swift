@@ -49,6 +49,10 @@ private struct Probe: Codable {
     var absenceConfirmed: Bool? = nil
     var accessibilityTrusted: Bool? = nil
     var transport: String = "accessibility"
+    /// Why a browser could not be read, without what that costs: the words
+    /// another browser's call quotes. Never printed on its own.
+    var reason: String? = nil
+    private enum CodingKeys: String, CodingKey { case state, detail, browser, snapshot, absenceConfirmed, accessibilityTrusted, transport }
 }
 
 private let permissionHelp = "Enable Accessibility for Seashell (or its terminal host) in System Settings → Privacy & Security → Accessibility, then check again. Browser developer settings are not needed."
@@ -66,6 +70,35 @@ private func clean(_ value: String?) -> String? {
 
 private func matches(_ pattern: String, _ text: String) -> Bool {
     text.range(of: pattern, options: .regularExpression) != nil
+}
+
+private func browserName(_ browser: String?) -> String { browser == "chrome" ? "Chrome" : "Safari" }
+
+/// The browsers whose Meet page this helper reads speaker names from. Safari
+/// exposes the same DOM classes (AXDOMClassList) but not ChromeAXNodeId, and
+/// no Safari call has been checked against chromeSpeakers yet: until one has,
+/// a Safari call is detected but unnamed. `--dump-tree` reads the classes in
+/// Safari too, so one sanitized Safari call can settle it.
+private func readsNames(_ browser: String?) -> Bool { browser == "chrome" }
+
+/// A tab or window title that could be Google Meet's ("Meet - abc-defg-hij").
+private func meetLike(_ text: String) -> Bool {
+    matches("(?i)\\bmeet\\b", text) || matches("\\b[a-z]{3}-[a-z]{4}-[a-z]{3}\\b", text)
+}
+
+/// A window can withhold its page from Accessibility (a browser that never
+/// turned its pages' Accessibility on, such as a second Chrome a developer tool
+/// drives) and still answer for its own title and its tabs' titles, which are
+/// the browser's interface, not the page. When every one of those is there and
+/// none looks like Meet, the window cannot be holding the call. Anything less,
+/// an untitled tab or a window read in part, keeps it a possible call.
+private func cannotHoldMeet(_ window: AXNode) -> Bool {
+    let contents = browserScaffold(window)
+    guard contents.count > 1, !contents.contains(where: { $0.incomplete == true }) else { return false }
+    let tabs = contents.filter { $0.role == "AXRadioButton" || $0.role == "AXTab" }
+    guard tabs.allSatisfy({ !labels($0).isEmpty }) else { return false }
+    let titles = labels(window) + tabs.flatMap(labels)
+    return !titles.isEmpty && !titles.contains(where: meetLike)
 }
 
 private func meetPath(_ address: String?) -> String? {
@@ -181,14 +214,18 @@ private func chromeSpeakers(_ area: AXNode) -> SpeakerEvidence {
 
 private func analyze(_ tree: BrowserTree) -> Probe {
     let browser = tree.browser
-    guard tree.running else { return Probe(state: "idle", detail: "Browser is not running.", browser: browser, absenceConfirmed: true) }
-    guard let root = tree.root else { return Probe(state: "unavailable", detail: "Browser Accessibility tree is unavailable; speaker names are off, and browser calls ask before recording.", browser: browser) }
-    let nodes = walk(root)
-    guard nodes.count <= maxNodes else {
-        return Probe(state: "unavailable", detail: "Browser Accessibility inspection exceeded its limit; speaker names are off, and browser calls ask before recording.", browser: browser)
+    let name = browserName(browser)
+    // Whether a browser call asks before recording depends on the calendar and
+    // settings, which this helper doesn't see; say only what names lose.
+    func unreadable(_ reason: String) -> Probe {
+        Probe(state: "unavailable", detail: reason + " Speaker names are off until \(name) can be read.", browser: browser, reason: reason)
     }
+    guard tree.running else { return Probe(state: "idle", detail: "Browser is not running.", browser: browser, absenceConfirmed: true) }
+    guard let root = tree.root else { return unreadable("\(name) did not answer Accessibility.") }
+    let nodes = walk(root)
+    guard nodes.count <= maxNodes else { return unreadable("\(name) has more windows and tabs than Seashell reads.") }
     var uncertainty: String? = nodes.contains(where: { $0.incomplete == true })
-        ? "Browser Accessibility inspection was incomplete." : nil
+        ? "Browser Accessibility inspection was incomplete. \(name) did not answer in full, as happens when the Mac is busy." : nil
     let scaffold = browserScaffold(root)
     // Settings, downloads and similar windows have no tabs and no page, so they
     // say nothing about calls. Counting them made every Meet window "uncertain"
@@ -200,15 +237,15 @@ private func analyze(_ tree: BrowserTree) -> Probe {
         return contents.count == 1 || contents.contains { $0.incomplete == true || $0.role == "AXWebArea" || $0.role == "AXTabGroup" }
     }
     guard !windows.isEmpty else {
-        if let uncertainty { return Probe(state: "unavailable", detail: uncertainty + " Speaker names are off, and browser calls ask before recording.", browser: browser) }
+        if let uncertainty { return unreadable(uncertainty) }
         if tree.offscreenWindows == true {
-            return Probe(state: "unavailable", detail: "Meet is out of view (another desktop or full screen). A call already recording keeps recording; speaker names pause.", browser: browser)
+            return Probe(state: "unavailable", detail: "\(name) is on another desktop or in full screen, out of Accessibility's view. A call already recording keeps recording; speaker names resume when its window is on this desktop.", browser: browser)
         }
         return Probe(state: "idle", detail: "Browser has no open windows.", browser: browser, absenceConfirmed: true)
     }
     let webAreas = scaffold.filter { $0.role == "AXWebArea" }
     if !webAreas.allSatisfy({ clean($0.url) != nil }) {
-        uncertainty = uncertainty ?? "A browser page does not expose its address through Accessibility."
+        uncertainty = uncertainty ?? "A \(name) page does not expose its address through Accessibility."
     }
     // Only a complete window can establish positive call state. An incomplete
     // different window must suppress names, not erase that observed call.
@@ -227,15 +264,15 @@ private func analyze(_ tree: BrowserTree) -> Probe {
     // Browsers commonly omit background tab contents from AX. A hidden Meet tab
     // could be another active call; it must not become "left" or a named speaker.
     if meetTabs.count > calls.count {
-        uncertainty = uncertainty ?? "A Google Meet tab is not exposed through Accessibility. Bring that tab into view."
+        uncertainty = uncertainty ?? "A Google Meet tab in \(name) is not in view, and Accessibility reads only the tab in view. Bring that tab to the front."
     }
     // A split view or browser sidebar can expose multiple pages in one window;
     // its extra web area must not hide a different window's unreadable content.
-    if !windows.allSatisfy({ window in browserScaffold(window).contains { $0.role == "AXWebArea" } }) {
-        uncertainty = uncertainty ?? "A browser window does not expose its page through Accessibility."
+    if !windows.allSatisfy({ window in browserScaffold(window).contains { $0.role == "AXWebArea" } || cannotHoldMeet(window) }) {
+        uncertainty = uncertainty ?? "A \(name) window does not show its page to Accessibility, and its title doesn't rule out a Google Meet call. Bring that window to the front, or close it if it isn't the call."
     }
     if calls.isEmpty {
-        if let uncertainty { return Probe(state: "unavailable", detail: uncertainty + " Speaker names are off, and browser calls ask before recording.", browser: browser) }
+        if let uncertainty { return unreadable(uncertainty) }
         // Tab titles are useful discovery hints, not authoritative proof that a
         // previously joined meeting ended (custom/hidden tabs can omit them).
         return Probe(state: "idle", detail: "No visible Google Meet call found.", browser: browser, absenceConfirmed: false)
@@ -255,24 +292,29 @@ private func analyze(_ tree: BrowserTree) -> Probe {
         }
         if inCall && notJoined { return Probe(state: "unavailable", detail: "Google Meet Accessibility shows conflicting call states; waiting for a stable page.", browser: browser) }
         if inCall {
-            let evidence = browser == "chrome" ? chromeSpeakers(area) : SpeakerEvidence(participants: [], available: false)
+            let evidence = readsNames(browser) ? chromeSpeakers(area) : SpeakerEvidence(participants: [], available: false)
             namesAvailable = evidence.available
             joined.append(Snapshot(meeting: path, joined: true, participants: evidence.participants))
         } else if notJoined { explicitNonCalls += 1 }
-        else { uncertainty = uncertainty ?? "A Google Meet page is visible but its call state is not readable." }
+        else { uncertainty = uncertainty ?? "A Google Meet page in \(name) is visible but its call state is not readable." }
     }
     guard joined.count <= 1 else { return Probe(state: "ambiguous", detail: "Multiple joined Google Meet calls; keep only the call you want to record open.", browser: browser) }
     if var snapshot = joined.first {
         if let uncertainty {
             snapshot.participants = []
-            return Probe(state: "unavailable", detail: "Meet detected; speaker names are paused. " + uncertainty, browser: browser, snapshot: snapshot)
+            let detail = readsNames(browser) ? "Meet detected in \(name); speaker names are paused. " + uncertainty : unnamedCall(browser) + ". " + uncertainty
+            return Probe(state: "unavailable", detail: detail, browser: browser, snapshot: snapshot, reason: uncertainty)
         }
         let remote = snapshot.participants.filter { !$0.`self` && $0.speaking }
-        let detail = remote.count == 1 ? "Meet hint: \(remote[0].name)" : remote.count > 1 ? "Meet connected · overlapping speakers" : namesAvailable ? "Meet connected · waiting for a speaker signal" : browser == "chrome" ? "Meet detected · open Meet’s People panel to identify your tile, or mute your microphone for remote speaker names" : "Meet detected · speaker names currently require Google Chrome"
+        let detail = remote.count == 1 ? "Meet hint: \(remote[0].name)" : remote.count > 1 ? "Meet connected · overlapping speakers" : namesAvailable ? "Meet connected · waiting for a speaker signal" : readsNames(browser) ? "Meet detected · open Meet’s People panel to identify your tile, or mute your microphone for remote speaker names" : unnamedCall(browser)
         return Probe(state: "connected", detail: detail, browser: browser, snapshot: snapshot)
     }
-    if let uncertainty { return Probe(state: "unavailable", detail: uncertainty + " Speaker names are off, and browser calls ask before recording.", browser: browser) }
+    if let uncertainty { return unreadable(uncertainty) }
     return Probe(state: "idle", detail: "Google Meet is at the join or departure screen.", browser: browser, absenceConfirmed: explicitNonCalls == calls.count)
+}
+
+private func unnamedCall(_ browser: String?) -> String {
+    "Meet detected in \(browserName(browser)) · speaker names from Meet need Chrome for now; voices are still separated after the call"
 }
 
 private func aggregate(_ probes: [Probe]) -> Probe {
@@ -284,7 +326,12 @@ private func aggregate(_ probes: [Probe]) -> Probe {
         // browser activity can contaminate mixed audio, so never carry names.
         if blocked.state != "permission", let active = probes.first(where: { $0.snapshot?.joined == true }), var snapshot = active.snapshot {
             snapshot.participants = []
-            return Probe(state: "unavailable", detail: "Meet detected; speaker names are paused until all browser windows can be checked.", browser: active.browser, snapshot: snapshot)
+            // A call in a browser names aren't read from loses nothing to the
+            // other browser; saying it does would point at the wrong fix.
+            let detail = blocked.browser == active.browser ? active.detail
+                : !readsNames(active.browser) ? unnamedCall(active.browser)
+                : "Meet detected in \(browserName(active.browser)); speaker names are paused until \(browserName(blocked.browser)) can be read. " + (blocked.reason ?? blocked.detail)
+            return Probe(state: "unavailable", detail: detail, browser: active.browser, snapshot: snapshot)
         }
         return blocked
     }
@@ -305,17 +352,15 @@ private final class AXReader {
         self.readsSpeakerMetadata = readsSpeakerMetadata
     }
 
-    private func read(_ element: AXUIElement, _ attribute: String, speakerOnly: Bool = false) -> CFTypeRef? {
-        guard ProcessInfo.processInfo.systemUptime < deadline else {
-            if speakerOnly { speakerFailures += 1 } else { failures += 1 }
-            return nil
-        }
+    /// `optional`: a value that can only ever rule something out, so one that
+    /// does not answer counts as no value rather than an incomplete read.
+    private func read(_ element: AXUIElement, _ attribute: String, speakerOnly: Bool = false, optional: Bool = false) -> CFTypeRef? {
+        let fail = { if optional { return }; if speakerOnly { self.speakerFailures += 1 } else { self.failures += 1 } }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { fail(); return nil }
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         if error == .success { return value }
-        if ![AXError.attributeUnsupported, .noValue].contains(error) {
-            if speakerOnly { speakerFailures += 1 } else { failures += 1 }
-        }
+        if ![AXError.attributeUnsupported, .noValue].contains(error) { fail() }
         return nil
     }
     private func text(_ value: CFTypeRef?) -> String? {
@@ -363,6 +408,8 @@ private final class AXReader {
             }
         }
         let isMeet = insideMeet || (role == "AXWebArea" && meetPath(output.url) != nil)
+        // The browser's own title for the window, for cannotHoldMeet only.
+        if role == "AXWindow" { output.title = text(read(element, kAXTitleAttribute, optional: true)) }
         if isMeet || role == "AXRadioButton" || role == "AXTab" {
             output.title = text(read(element, kAXTitleAttribute))
             output.description = text(read(element, kAXDescriptionAttribute))
@@ -396,12 +443,12 @@ private final class AXReader {
     }
 }
 
-private func liveTree(_ browser: String, deadline: TimeInterval) -> BrowserTree {
+private func liveTree(_ browser: String, deadline: TimeInterval, dumping: Bool = false) -> BrowserTree {
     let bundle = browser == "chrome" ? "com.google.Chrome" : "com.apple.Safari"
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).filter { !$0.isTerminated }
     guard !apps.isEmpty else { return BrowserTree(browser: browser, running: false) }
     guard apps.count <= 4 else { return BrowserTree(browser: browser, running: true) }
-    let reader = AXReader(deadline: deadline, readsSpeakerMetadata: browser == "chrome")
+    let reader = AXReader(deadline: deadline, readsSpeakerMetadata: readsNames(browser) || dumping)
     let roots = apps.map { reader.application(AXUIElementCreateApplication($0.processIdentifier)) }
     let root = AXNode(role: "AXApplication", children: roots)
     // Owner, layer, size and alpha need no Screen Recording permission; titles do and are not read.
@@ -477,7 +524,7 @@ private let trees = browsers.map { browser in
     let now = ProcessInfo.processInfo.systemUptime
     let budget = max(0, deadline - now) / Double(max(1, remainingBrowsers))
     if runningBrowsers.contains(browser) { remainingBrowsers -= 1 }
-    return liveTree(browser, deadline: min(deadline, now + budget))
+    return liveTree(browser, deadline: min(deadline, now + budget), dumping: argument("--dump-tree", in: args) != nil)
 }
 if let path = argument("--dump-tree", in: args) {
     // Explicit developer diagnostics only. Production probing never saves UI
@@ -487,6 +534,7 @@ if let path = argument("--dump-tree", in: args) {
         let meet = insideMeet || meetPath(node.url) != nil
         if !meet {
             if node.role == "AXWebArea" { result.url = "https://example.invalid/" }
+            if node.role == "AXWindow" { result.title = labels(node).contains(where: meetLike) ? "Meet window" : "Other window" }
             if ["AXRadioButton", "AXTab"].contains(node.role), !labels(node).contains(where: { $0.hasPrefix("Meet") || $0.hasPrefix("Google Meet") }) {
                 result.title = "Other tab"; result.description = nil; result.help = nil; result.value = nil
             }

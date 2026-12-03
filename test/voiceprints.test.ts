@@ -14,7 +14,7 @@ import { findTranscriptRecord, renameTranscriptSpeaker, saveTranscriptRecord, tr
 import type { TranscriptRecord } from '../src/transcript-types.ts';
 import {
   applyVoiceSuggestions, forgetExpiredMeetingVoices, forgetVoiceprint, listVoiceprints, matchKnownVoices, rememberVoice, saveMeetingVoices,
-  voicesDirectory,
+  teachableVoices, voicesDirectory,
 } from '../src/voiceprints.ts';
 
 let root = '';
@@ -184,6 +184,44 @@ test('finalizing a call suggests known voices and keeps its voices out of the tr
   expect(existsSync(join(library, 'Voices'))).toBe(false);
 });
 
+test('a finalized call numbers its voices without gaps, and a stray voice keeps neither a number nor a voice', async () => {
+  const store = new CaptureSessionStore({ libraryDir: library, sessionId: 'numbered', startedAtUnixMs: 1 });
+  const pcm = Buffer.alloc(64_000);
+  for (let offset = 0; offset < pcm.length; offset += 2) pcm.writeInt16LE(Math.round(3000 * Math.sin(offset / 5)), offset);
+  writeFileSync(join(root, 'numbered.wav'), pcmS16leToWav(pcm));
+  store.commitChunk({ sourcePath: join(root, 'numbered.wav'), trackId: 'system-audio', startSeconds: 0, endSeconds: 2, audible: true });
+  const record = await finalizeCaptureTranscript(store.manifestPath, {
+    diarizeSystemAudio: true, strictSpeakers: true,
+    systemDiarizer: async (_path, options) => {
+      options.onVoices?.(new Map([
+        ['A', { ...voice(2), spans: [[0, 20]] }],
+        ['B', { ...voice(4), spans: [[22, 40]] }],
+        ['C', { ...voice(6, 0, 7, 0.4), spans: [[41, 41.4]] }],
+      ]));
+      return { speakers: [{ id: 'A', label: 'A' }, { id: 'B', label: 'B' }, { id: 'C', label: 'C' }], transcript: [
+        { start: 0, end: 20, speaker: 'A', text: 'Here is the made-up plan.' },
+        { start: 20.5, end: 21.5, speaker: 'UNKNOWN', text: 'Sorry, go on.' },
+        { start: 22, end: 40, speaker: 'B', text: 'And the made-up budget.' },
+        { start: 41, end: 41.4, speaker: 'C', text: 'Right.' },
+      ] };
+    },
+  });
+  // The unknown speaker came second and once took number 2, so B was "Remote speaker 3".
+  expect(record.speakers).toEqual([
+    { id: 'REMOTE_A', label: 'Remote speaker 1' },
+    { id: 'REMOTE_UNKNOWN', label: 'Unknown remote speaker' },
+    { id: 'REMOTE_B', label: 'Remote speaker 2' },
+  ]);
+  expect(record.transcript.map((segment) => [segment.speaker, segment.text])).toEqual([
+    ['REMOTE_A', 'Here is the made-up plan.'],
+    ['REMOTE_UNKNOWN', 'Sorry, go on.'],
+    ['REMOTE_B', 'And the made-up budget.'],
+    ['REMOTE_UNKNOWN', 'Right.'],
+  ]);
+  const kept = JSON.parse(readFileSync(join(root, 'Voices', 'meetings', 'numbered.json'), 'utf8'));
+  expect(Object.keys(kept.voices)).toEqual(['REMOTE_A', 'REMOTE_B']);
+});
+
 /** Finalize a two-second call in the library's capture store, its voices from a stand-in separation. */
 async function finalizeCall(id: string): Promise<TranscriptRecord> {
   const store = new CaptureSessionStore({ libraryDir: library, sessionId: id, startedAtUnixMs: 1 });
@@ -274,4 +312,11 @@ test('the labeler itself drops a suggestion the meeting\'s evidence contradicts'
     evidence: { screenshots: [], attendees: [{ name: 'Ada Example' }, { name: 'Grace Example' }] },
   });
   expect(speakers).toEqual([{ id: 'REMOTE_SPEAKER_00', label: 'Remote speaker 1' }]);
+});
+
+test('a meeting says which of its voices naming would teach: those kept with enough clean speech', () => {
+  const spans: Array<[number, number]> = [[0, 40]];
+  saveMeetingVoices('kickoff', new Map([['REMOTE_00', { ...voice(0), spans }], ['REMOTE_01', { ...voice(1, 0, 2, 4), spans }]]));
+  expect([...teachableVoices('kickoff')]).toEqual(['REMOTE_00']);
+  expect(teachableVoices('never-separated').size).toBe(0);
 });

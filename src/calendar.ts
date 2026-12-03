@@ -2,6 +2,7 @@ import { execFile, spawnSync } from 'child_process';
 import { existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { attendeeDisplayName } from './attendee-names.ts';
 import type { MeetingCalendarEvent } from './meeting-artifact.ts';
 import { CALENDAR_RUNTIME_HELPER, prepareRuntimeHelper } from './runtime-host.ts';
 
@@ -80,9 +81,14 @@ function parseCalendarEvent(value: unknown, index: number): MeetingCalendarEvent
     attendees: attendees.flatMap((raw) => {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
       const attendee = raw as Record<string, unknown>;
-      if (typeof attendee.name !== 'string' || !attendee.name.trim()) return [];
+      // An invite with only an address gives it as the name: the person is stored by their address's words.
+      const name = attendeeDisplayName({
+        ...(typeof attendee.name === 'string' ? { name: attendee.name } : {}),
+        ...(typeof attendee.email === 'string' ? { email: attendee.email } : {}),
+      });
+      if (!name) return [];
       return [{
-        name: attendee.name.trim(),
+        name,
         ...(typeof attendee.email === 'string' ? { email: attendee.email } : {}),
         ...(typeof attendee.response === 'string' ? { response: attendee.response } : {}),
       }];

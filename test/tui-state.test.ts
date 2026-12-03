@@ -8,6 +8,7 @@ import {
   moveSelection,
   moveTranscriptScroll,
   speakerColors,
+  speakerDisplayName,
   tuiLayout,
   wrapWords,
 } from '../src/tui-state.ts';
@@ -136,4 +137,14 @@ test('a time in a sentence is not zero-padded; only an aligned column pads it', 
   expect(sentenceClock(7)).toBe('0:07');
   expect(sentenceClock(3723)).toBe('1:02:03');
   expect(formatTuiClock(121)).toBe('02:01');
+});
+
+test('a voice named from an invite\'s address reads as the person, while its saved label stays the address', () => {
+  expect(speakerDisplayName('REMOTE_00', 'dana.whitfield@acme.example')).toBe('Dana Whitfield');
+  expect(speakerDisplayName('REMOTE_01', 'aj.abarca@acme.example')).toBe('AJ Abarca');
+  // An address that names no one is left as it is; so are real names and Seashell's own.
+  expect(speakerDisplayName('REMOTE_02', 'team@acme.example')).toBe('team@acme.example');
+  expect(speakerDisplayName('REMOTE_00', 'Priya')).toBe('Priya');
+  expect(speakerDisplayName('REMOTE_00', 'Remote speaker 2')).toBe('Speaker 2');
+  expect(speakerDisplayName('LOCAL', 'Microphone')).toBe('You');
 });

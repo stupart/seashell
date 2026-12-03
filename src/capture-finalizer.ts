@@ -28,6 +28,7 @@ import { carryCaptureNotes } from './owner-notes.ts';
 import { isLikelySystemAudioLeak } from './live-echo.ts';
 import { meetSpeakerForSegment, nameRemoteSpeakers, readMeetSamples, type MeetSpeaker } from './meet-speakers.ts';
 import { amplifyPcm, hasAudiblePcmSignal, pcmS16leSignalLevel, pcmS16leToWav, quietAudioGain } from './live-system-audio.ts';
+import { numberRemoteSpeakers } from './speaker-labeling.ts';
 import { createTranscriptRecord } from './transcript-record.ts';
 import { findTranscriptRecord, saveTranscriptRecord } from './transcript-library.ts';
 import { coalesceTranscriptSegments } from './transcript-renderer.ts';
@@ -414,20 +415,20 @@ export async function finalizeCaptureTranscript(
       .reduce<readonly TranscriptSegment[]>((current, segment) => (
         reconcileCaptureEcho(current, segment)
       ), []);
-    const remoteSpeakerIds = [...new Set(reconciled.flatMap((segment) => (
-      segment.speaker?.startsWith('REMOTE_') ? [segment.speaker] : []
-    )))];
+    // A stray voice folded away has no lines left to name, so it keeps no voice either.
+    const remote = numberRemoteSpeakers(reconciled);
+    for (const id of remote.folded) { remoteVoices.delete(id); voiceNames.delete(id); }
     const duration = Math.max(0, ...manifest.chunks.map((chunk) => chunk.endMs)) / 1_000;
     if (meetSpeakers.size > 0) speakerAnalysis = { status: 'platform-hints',
       detail: 'Names suggested by Google Meet speaking indicators. Review overlap and speaker changes; other computer audio may be misattributed.' };
     const record = createTranscriptRecord({
       speakerAnalysis,
-      transcript: [...reconciled],
+      transcript: remote.transcript,
       speakers: [
         ...(hasMicrophone
           ? [{ id: 'LOCAL', label: 'Microphone' }]
           : []),
-        ...remoteSpeakerIds.map((id, index) => ({ id, label: id === 'REMOTE_UNKNOWN' ? 'Unknown remote speaker' : `Remote speaker ${index + 1}` })),
+        ...remote.speakers,
         ...[...meetSpeakers.values()].filter(speaker => reconciled.some(segment => segment.speaker === speaker.id)),
         ...(hasSystem && (reconciled.some(s => s.speaker === 'SYSTEM') || !reconciled.length)
           ? [{ id: 'SYSTEM', label: 'System audio' }] : []),

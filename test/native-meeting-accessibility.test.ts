@@ -183,6 +183,60 @@ describe.skipIf(!available)('native Accessibility classifier', () => {
       snapshot: { joined: true, participants: [] } });
     expect(probe(fixture.browsers).absenceConfirmed).not.toBe(true);
   });
+  // A second Chrome that a developer tool drives never turns its pages'
+  // Accessibility on; its window and tab titles still answer.
+  const opaque = (tabs: string[] = ['Release notes', 'Docs']): AXNode => window(
+    { role: 'AXTabGroup', children: tabs.map(tab => ({ role: 'AXRadioButton', title: tab })) },
+    { role: 'AXToolbar', children: [{ role: 'AXButton' }] },
+  );
+  const titled = (title: string, tabs?: string[]): AXNode => ({ ...opaque(tabs), title });
+  test.each(['window', 'second Chrome'])('a %s that withholds its page but is titled as no Meet call keeps the call named', (kind) => {
+    const fixture = actualFixture('chrome-speaking');
+    const root = fixture.browsers[0].root as AXNode;
+    root.children!.push(kind === 'window' ? titled('Release notes') : { role: 'AXApplication', children: [titled('about:blank', ['about:blank'])] });
+    const result = probe(fixture.browsers);
+    expect(result.state).toBe('connected');
+    expect(result.snapshot.participants).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'Seashell Test Speaker', self: false, speaking: true }),
+    ]));
+  });
+  test.each([
+    ['a Meet window title', titled('Meet - xyz-abcd-efg')],
+    ['a Meet tab title', titled('Release notes', ['Release notes', 'Meet – Design review'])],
+    ['a bare meeting code', titled('xyz-abcd-efg')],
+    ['an untitled tab', titled('Release notes', ['Release notes', ''])],
+    ['no titles at all', opaque([])],
+    ['a window read in part', { ...titled('Release notes'), incomplete: true }],
+  ])('a window that withholds its page with %s could be the call', (_kind, other) => {
+    const fixture = actualFixture('chrome-speaking');
+    (fixture.browsers[0].root as AXNode).children!.push(other);
+    const result = probe(fixture.browsers);
+    expect(result).toMatchObject({ state: 'unavailable', browser: 'chrome', snapshot: { joined: true, participants: [] } });
+    expect(result.detail).toContain('Meet detected in Chrome; speaker names are paused.');
+  });
+  test('a call in Safari says names need Chrome, not that another browser is in the way', () => {
+    const safariCall = browser([window(page([leave]))], 'safari');
+    const quiet = probe([browser([titled('Release notes')]), safariCall]);
+    expect(quiet).toMatchObject({ state: 'connected', browser: 'safari', snapshot: { joined: true, participants: [] } });
+    expect(quiet.detail).toContain('need Chrome');
+    const blocked = probe([browser([titled('Meet - xyz-abcd-efg')]), safariCall]);
+    expect(blocked).toMatchObject({ state: 'unavailable', browser: 'safari', snapshot: { joined: true, participants: [] } });
+    expect(blocked.detail).toContain('need Chrome');
+    expect(blocked.detail).not.toContain('paused until');
+    // A Safari too busy to answer in full still says so, so the watch reads it less often.
+    const busy = probe([browser([window(page([leave])), { role: 'AXWindow', incomplete: true }], 'safari')]);
+    expect(busy).toMatchObject({ state: 'unavailable', browser: 'safari', snapshot: { joined: true, participants: [] } });
+    expect(busy.detail).toContain('need Chrome');
+    expect(busy.detail).toContain('Browser Accessibility inspection was incomplete. Safari did not answer in full');
+  });
+  test('a Chrome call paused by Safari says which browser and why', () => {
+    const fixture = actualFixture('chrome-speaking');
+    fixture.browsers.push(browser([titled('Meet - xyz-abcd-efg')], 'safari'));
+    const result = probe(fixture.browsers);
+    expect(result).toMatchObject({ state: 'unavailable', browser: 'chrome', snapshot: { joined: true, participants: [] } });
+    expect(result.detail).toStartWith('Meet detected in Chrome; speaker names are paused until Safari can be read. A Safari window does not show its page');
+    expect(result.reason).toBeUndefined();
+  });
   test('incomplete Meet controls never establish a joined call or departure', () => {
     for (const control of [leave, { role: 'AXButton', title: 'Join now' }]) {
       const result = probe([browser([window(page([control, { role: 'AXUnknown', incomplete: true }]))])]);

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — honest microphone warnings, and the call's own microphone
+
+- **No more warnings for listening.** "Microphone is quiet", "No clear
+  microphone signal yet", "Computer audio is quiet" and "Your microphone hasn't
+  picked you up for a minute" are gone. Seashell records the raw microphone, so
+  muting in the call app never silenced it, and a quiet room or the other side
+  between talkers is normal.
+- **Said only when it's real:** a microphone that sends no sound at all, not
+  even room noise (muted on the device, unplugged, or the wrong input), is said
+  within 15 seconds of it opening, or after 45 seconds if it goes silent
+  mid-call; one whose level is too low to pick up a voice, after two minutes.
+  You get one notification per meeting. A microphone that stops sending audio
+  is still said at once.
+- **The call's microphone:** when Meet, Zoom or another call app uses an input
+  other than the Mac's default, Seashell records that input instead, so your
+  side sounds as the call hears it. On any doubt it records the default, as
+  before. If the call switches inputs, Seashell follows once the switch has
+  held for ten seconds, opening the new input before letting the old one go.
+  No new permission is needed. Turn it off with
+  `"meeting": { "microphone": { "followCall": false } }` in the settings file.
+
 ## Unreleased — film your whole screen, by choice
 
 - **Your whole screen, without asking:** calls can film your whole screen

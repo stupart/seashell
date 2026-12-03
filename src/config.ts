@@ -54,6 +54,8 @@ export interface SeashellMeetingConfig {
   video?: MeetingVideoConfig;
   /** A brief about 15 minutes before a calendar meeting with history. On unless turned off. */
   briefs?: { enabled?: boolean };
+  /** Record the microphone the call app records from, not only the Mac's default input (call-microphone.ts). On unless turned off. */
+  microphone?: { followCall?: boolean };
 }
 
 export type MeetingRouteRole = 'observer' | 'reconciliation' | 'chat';
@@ -343,7 +345,24 @@ function parseMeetingConfig(value: unknown): SeashellMeetingConfig | undefined {
     ...(routes === undefined ? {} : { routes }),
     ...(meeting.video === undefined ? {} : { video: parseMeetingVideoConfig(meeting.video) }),
     ...(meeting.briefs === undefined ? {} : { briefs: parseBriefsConfig(meeting.briefs) }),
+    ...(meeting.microphone === undefined ? {} : { microphone: parseMicrophoneConfig(meeting.microphone) }),
   };
+}
+
+function parseMicrophoneConfig(value: unknown): NonNullable<SeashellMeetingConfig['microphone']> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Sea Shell config meeting.microphone must be an object');
+  const microphone = value as Record<string, unknown>;
+  const unknown = Object.keys(microphone).find((key) => key !== 'followCall');
+  if (unknown) throw new Error(`Sea Shell config meeting.microphone.${unknown} is not supported`);
+  if (microphone.followCall !== undefined && typeof microphone.followCall !== 'boolean') {
+    throw new Error('Sea Shell config meeting.microphone.followCall must be a boolean');
+  }
+  return microphone.followCall === undefined ? {} : { followCall: microphone.followCall };
+}
+
+/** Recordings take the call app's microphone unless the owner turned it off. */
+export function followCallMicrophone(config: SeashellConfig): boolean {
+  return config.meeting?.microphone?.followCall !== false;
 }
 
 function parseBriefsConfig(value: unknown): NonNullable<SeashellMeetingConfig['briefs']> {

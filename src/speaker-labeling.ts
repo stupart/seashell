@@ -13,6 +13,8 @@ export interface MeetScreenshotEvidence {
 export interface MeetAttendee {
   name: string;
   email?: string;
+  /** The calendar's RSVP ("accepted", "declined"…): someone who declined is never a speaker's name. */
+  response?: string;
 }
 
 /**
@@ -103,25 +105,133 @@ function attendeeAliases(attendees: MeetAttendee[]): Map<string, string> {
     candidates.set(alias, names);
   };
 
+  const coming = new Set<string>();
   for (const attendee of attendees) {
     const name = attendee.name.trim();
     const normalized = normalizedWords(name);
     if (!name || !normalized) continue;
     add(normalized, name);
     add(normalized.split(' ')[0] ?? '', name);
+    if (attendee.response !== 'declined' && !emailAddress(name)) coming.add(name);
   }
 
+  // An invitee with no display name is listed by address ("over to Sam" once
+  // named the next voice "sam@example.com"), and one who declined is most
+  // likely not there. Neither is a speaker's name, but both still make a first
+  // name they share ambiguous: dropping someone who declined would hand their
+  // first name to the other invitee if they came anyway.
   return new Map(
     [...candidates]
-      .filter(([, names]) => names.size === 1)
+      .filter(([, names]) => names.size === 1 && coming.has([...names][0]!))
       .map(([alias, names]) => [alias, [...names][0]!] as const),
   );
+}
+
+/**
+ * A calendar event's invitees as EvidenceSpeakerLabeler's evidence, RSVPs
+ * included, or nothing when there is nobody to name. Use it only for an event
+ * proven to be the call (calendarEventIsThisCall in meeting-automation.ts) or
+ * chosen for it by hand: a nearby event's invitees are other people.
+ */
+export function inviteeEvidence(
+  attendees: readonly { name: string; email?: string; response?: string }[],
+): SpeakerLabelingEvidence | undefined {
+  if (!attendees.some((attendee) => attendee.response !== 'declined')) return undefined;
+  return {
+    attendees: attendees.map((attendee) => ({
+      name: attendee.name,
+      ...(attendee.email === undefined ? {} : { email: attendee.email }),
+      ...(attendee.response === undefined ? {} : { response: attendee.response }),
+    })),
+    screenshots: [],
+    activeSpeakers: [],
+  };
+}
+
+function emailAddress(name: string): boolean {
+  return /^[^\s@]+@[^\s@]+$/u.test(name);
 }
 
 /** A label that numbers a voice rather than naming a person. */
 export function anonymousSpeakerLabel(speaker: Speaker): boolean {
   const label = speaker.label.trim();
   return label === speaker.id || /^(?:SPEAKER|REMOTE)[_ ]\d+$|^Remote speaker \d+$|^(?:LOCAL|UNKNOWN|Unknown remote speaker)$/i.test(label);
+}
+
+/** Remote speech diarization could not give to a voice, and the stray voices folded into it. */
+export const UNKNOWN_REMOTE_SPEAKER = 'REMOTE_UNKNOWN';
+/**
+ * A separated remote voice heard for less than this, in at most
+ * STRAY_VOICE_LINES lines, is a stray: a few words split off someone's voice,
+ * a cough, a burst of echo. Across 17 recorded calls with 50 remote voices,
+ * two were this small, single lines of 0.5 s and 1.5 s; the next smallest, a
+ * line of 4 s, stays a voice.
+ */
+export const STRAY_VOICE_SECONDS = 3;
+export const STRAY_VOICE_LINES = 2;
+
+export interface NumberedRemoteSpeakers {
+  /** The transcript with each stray voice's lines given to the unknown remote speaker. */
+  transcript: TranscriptSegment[];
+  /** Every remote speaker left, in the order they first speak. */
+  speakers: Speaker[];
+  /** The stray voices folded away; nothing in the transcript is theirs any more. */
+  folded: Set<string>;
+}
+
+/**
+ * Number a new meeting's separated remote voices "Remote speaker 1, 2, 3…" in
+ * the order they first speak. The unknown remote speaker is not a voice and
+ * takes no number: counting it is how a call came to show speakers 1, 3 and 4.
+ * A stray voice beside a real one keeps its words and loses only who said
+ * them, to the unknown remote speaker; a call's only voices are never strays.
+ *
+ * Only labels are new. IDs stay diarization's (REMOTE_SPEAKER_00…), so the
+ * voices saved for voiceprints and the names Meet gave by voice, both keyed by
+ * ID, still line up. Run it when a meeting is first transcribed, never on a
+ * saved one: labels are part of a meeting's evidence (meeting-evidence.ts), so
+ * renumbering one would read as an edit.
+ */
+export function numberRemoteSpeakers(transcript: readonly TranscriptSegment[]): NumberedRemoteSpeakers {
+  const voice = (speaker?: string) => Boolean(speaker?.startsWith('REMOTE_') && speaker !== UNKNOWN_REMOTE_SPEAKER);
+  const heard = new Map<string, { seconds: number; lines: number }>();
+  for (const segment of transcript) {
+    if (!voice(segment.speaker)) continue;
+    const entry = heard.get(segment.speaker!) ?? { seconds: 0, lines: 0 };
+    entry.seconds += Math.max(0, segment.end - segment.start);
+    entry.lines += 1;
+    heard.set(segment.speaker!, entry);
+  }
+  const stray = ([, { seconds, lines }]: [string, { seconds: number; lines: number }]) =>
+    seconds < STRAY_VOICE_SECONDS && lines <= STRAY_VOICE_LINES;
+  const folded = new Set([...heard].some((entry) => !stray(entry)) ? [...heard].filter(stray).map(([id]) => id) : []);
+  const numbered = transcript.map((segment) => (folded.has(segment.speaker ?? '') ? { ...segment, speaker: UNKNOWN_REMOTE_SPEAKER } : segment));
+  let count = 0;
+  const speakers = firstSpeechOrder(numbered).filter((id) => id.startsWith('REMOTE_'))
+    .map((id) => ({ id, label: id === UNKNOWN_REMOTE_SPEAKER ? 'Unknown remote speaker' : `Remote speaker ${++count}` }));
+  return { transcript: numbered, speakers, folded };
+}
+
+/**
+ * Number an imported file's separated voices "Speaker 1, 2, 3…" in the order
+ * they first speak, as numberRemoteSpeakers does for meetings. A voice with no
+ * words in the transcript (its turns all fell between words, or to the local
+ * channel) takes no number and leaves the speaker table, so the numbers have
+ * no gaps. A label the separation gave, anything but the voice's ID, is kept.
+ */
+export function numberSpeakers(speakers: readonly Speaker[], transcript: readonly TranscriptSegment[]): Speaker[] {
+  const separated = new Map(speakers.map((speaker) => [speaker.id, speaker]));
+  let count = 0;
+  return firstSpeechOrder(transcript).flatMap((id) => {
+    const speaker = separated.get(id);
+    return speaker ? [{ ...speaker, label: speaker.label === speaker.id ? `Speaker ${++count}` : speaker.label }] : [];
+  });
+}
+
+/** Each speaker in the transcript once, by the time of their first line. */
+function firstSpeechOrder(transcript: readonly TranscriptSegment[]): string[] {
+  return [...new Set(transcript.toSorted((left, right) => left.start - right.start)
+    .flatMap((segment) => (segment.speaker ? [segment.speaker] : [])))];
 }
 
 function speakerAt(
@@ -280,10 +390,15 @@ export function parseSpeakerLabelingEvidence(value: unknown): SpeakerLabelingEvi
     }
     const attendee = raw as Record<string, unknown>;
     const name = (attendee.name as string).trim();
-    if (!name || (attendee.email !== undefined && typeof attendee.email !== 'string')) {
+    if (!name || (attendee.email !== undefined && typeof attendee.email !== 'string') ||
+      (attendee.response !== undefined && typeof attendee.response !== 'string')) {
       throw new Error(`Speaker evidence attendee ${index} is invalid`);
     }
-    return { name, ...(typeof attendee.email === 'string' ? { email: attendee.email } : {}) };
+    return {
+      name,
+      ...(typeof attendee.email === 'string' ? { email: attendee.email } : {}),
+      ...(typeof attendee.response === 'string' ? { response: attendee.response } : {}),
+    };
   });
   const parsedScreenshots = screenshots.map((raw, index): MeetScreenshotEvidence => {
     if (!raw || typeof raw !== 'object') {

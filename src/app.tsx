@@ -40,11 +40,11 @@ import {
 } from './meeting-artifact.ts';
 import { askDuringCall, catchUpQuestion, chatWithMeeting, enrichMeeting, type LiveAnswer } from './meeting-enrichment.ts';
 import { addMeetingNote, addRecordingNote, meetingOwnerNotes, recordingBundle } from './owner-notes.ts';
-import { briefKey, briefPointOwner, findBrief, makeBrief, newestSource, NoBriefHistoryError, readComingUp, type Brief, type BriefSource, type ComingUpMeeting } from './briefs.ts';
+import { briefKey, briefPointOwner, findBrief, makeBrief, newestSource, NoBriefHistoryError, ownerKeys, readComingUp, type Brief, type BriefSource, type ComingUpMeeting } from './briefs.ts';
 import { continuesList, draftFollowUp, draftText, mailtoUrl, type DraftKind, type FollowUpDraft } from './drafts.ts';
 import { Chalk } from 'chalk';
 import { CAUTION, CITED_TOO, HEADING, META, meetingViewLines, OWNER_NOTES_UNREAD, plainMeetingLines, SUBHEADING, whosWhoNames, type MeetingView } from './meeting-tui.ts';
-import { FROM_YOUR_NOTES_HELP, HELP_ROWS, HelpRow, KeyBar, Paragraph, Prompt, ScreenTitle, Sheet, sheetInset, SOURCE_REMOVED_HELP, Toast, withFix, type Hint, type TitleStatus } from './tui-chrome.tsx';
+import { FROM_YOUR_NOTES_HELP, HELP_ROWS, HelpRow, KeyBar, oneRow, Paragraph, Prompt, recorderHint, ScreenTitle, Sheet, sheetInset, SOURCE_REMOVED_HELP, Toast, withFix, type Hint, type TitleStatus } from './tui-chrome.tsx';
 import { lastTranscriptScroll, lineAt, timedTranscriptRows, transcriptWindow, wrappedMeetingRows, MouseScrollDecoder } from './transcript-viewport.ts';
 import {
   renderText,
@@ -112,6 +112,7 @@ import {
   tuiLayout,
   upcomingWhen,
   wrapWords,
+  YOUR_SPEAKER_ID,
 } from './tui-state.ts';
 import {
   DEFAULT_MEETING_AUTOMATION,
@@ -126,7 +127,7 @@ import {
   type MeetingSignalSnapshot,
 } from './meeting-automation.ts';
 import { acquireMeetingWatchLock, type MeetingWatchLock } from './watch-lock.ts';
-import { applySpeakerLabels, EvidenceSpeakerLabeler } from './speaker-labeling.ts';
+import { anonymousSpeakerLabel, applySpeakerLabels, EvidenceSpeakerLabeler, inviteeEvidence } from './speaker-labeling.ts';
 import { buildMeetingContext } from './meeting-context.ts';
 import { afterMeetingReady, askAutomationApprovalWithDialog } from './automations.ts';
 import { runAutomaticExtractors } from './extractors.ts';
@@ -134,11 +135,25 @@ import { meetingVideo, openMeetingVideo, videoMapIn } from './video-meeting.ts';
 import { clearVideoRequest, startRecordingWithVideo } from './video-recording.ts';
 import { speakerEngine, speakerModelSize } from './speaker-engine.ts';
 import { defaultWhisperPrompt } from './vocabulary.ts';
+import { teachableVoices } from './voiceprints.ts';
+import { attendeeDisplayName, isEmailAddress } from './attendee-names.ts';
+import {
+  idleForUpdate,
+  installVersion,
+  leavePlace,
+  newerInstall,
+  RELOAD_EXIT_CODE,
+  takeResumedPlace,
+  UPDATE_CHECK_MS,
+  type WindowPlace,
+} from './window-update.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const PROJECT_ROOT = join(dirname(__filename), '..');
 const WHISPER_SERVER = join(PROJECT_ROOT, 'whisper.cpp/build/bin/whisper-server');
 const MODEL_PATH = join(PROJECT_ROOT, 'models', DEFAULT_WHISPER_MODEL_FILENAME);
+/** The version this window runs, read as it opens: once Homebrew installs a newer one, it may remove this one's folder. */
+const RUNNING_VERSION = installVersion(PROJECT_ROOT);
 const HIGHLIGHT = new Chalk({ level: 1 }).black.bgYellow;
 /** Part of a row that says something about the rows, not what was said: dim. */
 const DIM = new Chalk({ level: 1 }).dim;
@@ -148,6 +163,11 @@ const SOFT_HIGHLIGHT = new Chalk({ level: 1 }).yellow.underline;
 type ListenerState = 'listening' | 'recording';
 type View = 'live' | 'record';
 type WatchOwnership = 'disabled' | 'checking' | 'owned' | 'external';
+
+/** A meeting's tabs, in the order 1, 2 and 3 choose them and ←→ step through them. */
+const MEETING_TABS: readonly MeetingView[] = ['notes', 'transcript', 'chat'];
+/** A remote voice that said this much is worth a name: naming it once teaches Seashell the voice. */
+const UNNAMED_VOICE_SECONDS = 30;
 
 interface ProcessingState {
   label: string;
@@ -387,6 +407,12 @@ export default function App(props: {
     upTo?: number } | null>(null);
   /** When a key was last pressed here: "What did I miss?" covers at least the time since. */
   const lastLookedAt = useRef(Date.now());
+  /** When anything was last pressed or scrolled here: someone may be reading, so the window does not reload under them. */
+  const lastInputAt = useRef(Date.now());
+  /** Where an older window was when it stepped aside for this one, which reopens there. */
+  const [resumed] = useState(takeResumedPlace);
+  /** A newer Seashell Homebrew installed, which this window moves onto once idle. */
+  const [newer, setNewer] = useState<string>();
   /** [u] A follow-up: its kind, then anything to add, at the key bar; the draft in a sheet. Its `ask` is what
    * was typed at "Anything to add?", so writing it again starts from it. */
   const [draftPrompt, setDraftPrompt] = useState<{ kind?: DraftKind; input: string } | null>(null);
@@ -446,6 +472,18 @@ export default function App(props: {
       setCaution(`${recoverable.length} recoverable live capture${recoverable.length === 1 ? '' : 's'} found · run seashell capture list`);
     }
   }, [refreshLibrary]);
+
+  // Reopened after an update: said once, unless something more needs saying.
+  useEffect(() => {
+    if (resumed?.from && RUNNING_VERSION) setNoticeState((current) => current ?? { text: `Updated to ${RUNNING_VERSION}.`, color: 'green' });
+  }, []);
+  // Now and then, whether Homebrew has installed a newer Seashell than this window runs.
+  useEffect(() => {
+    const look = () => setNewer(newerInstall(RUNNING_VERSION));
+    look();
+    const interval = setInterval(look, UPDATE_CHECK_MS);
+    return () => clearInterval(interval);
+  }, []);
 
   useEffect(() => {
     if (!automaticMeetingEnabled || listenerDisabled) {
@@ -979,6 +1017,19 @@ export default function App(props: {
   const showBackgroundStatus = (watchOwnership === 'external' && view === 'live') || Boolean(currentEntry?.captureState);
   // The newest meeting opens by itself, and giving way to a call that starts is part of that.
   const openedOnLaunch = useRef<string | undefined>(undefined);
+  // Reopened after an update, the window opens where the older one was, in place of the newest meeting.
+  const resumedOpen = useRef(false);
+  useEffect(() => {
+    if (!resumed || resumedOpen.current || !libraryEntries.length) return;
+    resumedOpen.current = true;
+    const entry = resumed.meetingId ? libraryEntries.find((candidate) => candidate.id === resumed.meetingId) : undefined;
+    if (entry) {
+      openedOnLaunch.current = entry.id;
+      openRecord(entry);
+      if (resumed.tab) setMeetingView(resumed.tab);
+    }
+    setHistoryOpen(Boolean(resumed.history));
+  }, [resumed, libraryEntries, openRecord]);
   useEffect(() => {
     if (watchOwnership !== 'external' || openedOnLaunch.current || view !== 'live' || activeBackgroundEntry) return;
     const newest = libraryEntries[0];
@@ -1264,16 +1315,7 @@ export default function App(props: {
                 },
               } : {}),
             });
-            const attendeeEvidence = targetMeeting.attendees.length > 0
-              ? {
-                  attendees: targetMeeting.attendees.map((attendee) => ({
-                    name: attendee.name,
-                    ...(attendee.email === undefined ? {} : { email: attendee.email }),
-                  })),
-                  screenshots: [],
-                  activeSpeakers: [],
-                }
-              : undefined;
+            const attendeeEvidence = inviteeEvidence(targetMeeting.attendees);
             const labeled = attendeeEvidence
               ? await applySpeakerLabels(finalized, new EvidenceSpeakerLabeler(), attendeeEvidence) as TranscriptRecord
               : finalized;
@@ -1549,6 +1591,43 @@ export default function App(props: {
     const named = whosWho.get(speaker.id);
     return named && !declinedNames.has(declinedKey(speaker.id, named)) ? { name: named, from: 'notes' } : undefined;
   };
+  // The people on the meeting's invite, for naming a voice in one key while the picker is open: by the name they go by,
+  // never you, a room or anyone who said no, and nobody a voice here is already called.
+  const inviteNames = useMemo(() => {
+    if (!speakerPickerOpen || !currentMeeting || !currentRecord) return [];
+    let you = new Set<string>();
+    try { you = ownerKeys(libraryRoot, currentMeeting.calendar); } catch { /* Then everyone on the invite is offered. */ }
+    const lower = (text: string) => text.toLocaleLowerCase('en-US');
+    const taken = currentRecord.speakers.map((speaker) => lower(speakerDisplayName(speaker.id, speaker.label)));
+    // "Dana" here already is the invite's "Dana Whitfield", and the other way round.
+    const used = (name: string) => taken.some((label) => label === name || label.startsWith(`${name} `) || name.startsWith(`${label} `));
+    const names: string[] = [];
+    for (const person of [...currentMeeting.calendar?.attendees ?? [], ...currentMeeting.attendees]) {
+      if (you.has(lower(person.email?.trim() || person.name.trim())) || person.response === 'declined'
+        || /@resource\.calendar\.google\.com$/iu.test(person.email ?? '')) continue;
+      const name = attendeeDisplayName(person);
+      if (!name || isEmailAddress(name) || used(lower(name)) || names.some((other) => lower(other) === lower(name))) continue;
+      names.push(name);
+    }
+    return names.slice(0, 9);
+  }, [speakerPickerOpen, currentMeeting, currentRecord?.speakers, libraryRoot]);
+  // Voices that said enough to know them by and still have no name, once the meeting is over: the transcript says so
+  // in one quiet line, until they are named.
+  const unnamedVoices = useMemo(() => {
+    if (view !== 'record' || !currentRecord || currentRecordBusy) return [];
+    const spoke = new Map<string, number>();
+    for (const segment of currentRecord.transcript) {
+      if (segment.speaker) spoke.set(segment.speaker, (spoke.get(segment.speaker) ?? 0) + Math.max(0, segment.end - segment.start));
+    }
+    return currentRecord.speakers.filter((speaker) => speaker.id !== YOUR_SPEAKER_ID && speaker.id !== 'SYSTEM' && !speaker.suggestion
+      && anonymousSpeakerLabel(speaker) && (spoke.get(speaker.id) ?? 0) >= UNNAMED_VOICE_SECONDS).map((speaker) => speaker.id);
+  }, [view, currentRecord, currentRecordBusy]);
+  // Naming them teaches Seashell their voices only when the meeting kept them, so only then does the line promise it.
+  const unnamedTeach = useMemo(() => {
+    if (!unnamedVoices.length || !currentRecord) return false;
+    const kept = teachableVoices(currentRecord.id);
+    return unnamedVoices.some((id) => kept.has(id));
+  }, [unnamedVoices, currentRecord?.id]);
   const auxiliaryMeetingLines = useMemo(() => (
     currentMeeting && meetingView !== 'transcript'
       ? wrappedMeetingRows([...(yourSide && view === 'record' && meetingView === 'notes' ? [`${CAUTION}${yourSide}`, ''] : []), ...meetingLines], contentColumns)
@@ -1981,6 +2060,51 @@ export default function App(props: {
     setBriefSheet(back.sheet);
   };
 
+  /** One of a meeting's tabs, from its top; the transcript follows a call's latest words. */
+  const showTab = (tab: MeetingView) => {
+    setMeetingView(tab);
+    if (tab === 'transcript') setFollowLiveTranscript(true);
+    setTranscriptScroll(0);
+  };
+
+  /** Space: a recording by hand, or, after asking, the end of the one running. The background recorder's, when it
+   * runs; otherwise this window's own. Stopping is never one stray key away. */
+  const recordByHand = () => {
+    if (watchOwnership === 'external') {
+      if (activeBackgroundEntry) {
+        // Named for the recording asked about, so a stop read late can never end a later one.
+        setConfirmStop({ own: false, title: activeBackgroundEntry.title,
+          ...(activeBackgroundEntry.id === backgroundWatch?.sessionId ? { sessionId: activeBackgroundEntry.id } : {}) });
+        return;
+      }
+      try {
+        // Plain Space is audio only, even if an earlier request for video was never picked up.
+        clearVideoRequest();
+        writeMeetingCommand('start');
+        setNotice('Starting a recording…');
+      } catch (cause) { setError(`Could not start recording: ${cause instanceof Error ? cause.message : String(cause)}`); }
+      return;
+    }
+    if (listenerDisabled) return;
+    if (!pausedRef.current) { setConfirmStop({ own: true, ...(/^Live \d/u.test(liveRecordRef.current.title) ? {} : { title: liveRecordRef.current.title }) }); return; }
+    if (automaticCandidate) {
+      meetingAutomationController.current.decline();
+      setAutomationPhase(meetingAutomationController.current.state.phase);
+      setAutomaticCandidate(null);
+    }
+    setListeningPaused(false);
+  };
+
+  /** V: a recording by hand with video of what a call films: the call's window, or the screen only when the person chose that. */
+  const recordWithVideo = () => {
+    if (watchOwnership !== 'external') { setCaution('Recording with video needs the background recorder. Press , to start it.'); return; }
+    if (activeBackgroundEntry) { setCaution('Already recording. Video can only start with a new recording.'); return; }
+    try {
+      startRecordingWithVideo();
+      setNotice('Starting a recording with video…');
+    } catch (cause) { setError(`Could not start recording: ${cause instanceof Error ? cause.message : String(cause)}`); }
+  };
+
   // The sheets that scroll, as rows: an answer during the call, a follow-up, a brief.
   // Sheets start where the notes do, a column in on a wide window.
   const sheetColumns = terminal.columns - 2 - sheetInset(terminal.columns);
@@ -2099,6 +2223,7 @@ export default function App(props: {
   }, [mouseEnabled, stdin, stdout]);
 
   useInput((input, key) => {
+    lastInputAt.current = Date.now();
     const mouse = mouseDecoder.current.read(input);
     if (mouse.consumed) {
       if (mouseEnabled && mouse.events.length) {
@@ -2284,6 +2409,11 @@ export default function App(props: {
         setDeclinedNames((current) => new Set([...current, declinedKey(chosen.id, suggestion.name)]));
         setNotice(`Left ${speakerDisplayName(chosen.id, chosen.label)} unnamed.`);
       }
+      // Someone on the invite, by their number: named in one key, which also teaches the voice.
+      else if (/^[1-9]$/u.test(input) && chosen && chosen.id !== YOUR_SPEAKER_ID && inviteNames[Number(input) - 1]) {
+        const name = inviteNames[Number(input) - 1]!;
+        renameSpeaker(chosen.id, name, `${speakerDisplayName(chosen.id, chosen.label)} is now ${name}.`);
+      }
       else if (key.return) {
         const speaker = speakers[speakerSelection];
         setSpeakerPickerOpen(false);
@@ -2466,6 +2596,10 @@ export default function App(props: {
       gracefulExit();
       return;
     }
+    // Space records by hand, or stops what is recording, from any screen, and V records with video: the title line's
+    // right end says which. The background recorder takes them while this window works on something else.
+    if (input === ' ' && (watchOwnership === 'external' || !processing)) { recordByHand(); return; }
+    if (input === 'V') { recordWithVideo(); return; }
     if (processing) return;
     if (input === 'i') { setAudioHelpOpen(true); return; }
     // "Mic not allowed" during a call: Enter leads the key bar, and asks for it.
@@ -2599,12 +2733,13 @@ export default function App(props: {
       return;
     }
     if (currentMeeting && input >= '1' && input <= '3') {
-      const views: MeetingView[] = ['notes', 'transcript', 'chat'];
-      setMeetingView(views[Number(input) - 1]!);
-      if (input === '2') setFollowLiveTranscript(true);
-      setTranscriptScroll(0);
-      setError(null);
-      setNotice(null);
+      showTab(MEETING_TABS[Number(input) - 1]!);
+      return;
+    }
+    // ←→ step through the tabs wherever they show, stopping at either end; sheets and typing keep their own arrows.
+    if (currentMeeting && !drawerOnly && (key.leftArrow || key.rightArrow)) {
+      const next = MEETING_TABS[MEETING_TABS.indexOf(meetingView) + (key.rightArrow ? 1 : -1)];
+      if (next) showTab(next);
       return;
     }
     if (input === 't') {
@@ -2645,46 +2780,15 @@ export default function App(props: {
       resetLiveSession();
       return;
     }
-    // With the background recorder, Space records by hand and stops any recording.
-    if (input === ' ' && watchOwnership === 'external') {
-      if (activeBackgroundEntry) {
-        setConfirmStop({ own: false, title: activeBackgroundEntry.title,
-          ...(activeBackgroundEntry.id === backgroundWatch?.sessionId ? { sessionId: activeBackgroundEntry.id } : {}) });
-        return;
-      }
-      try {
-        // Plain Space is audio only, even if an earlier request for video was never picked up.
-        clearVideoRequest();
-        writeMeetingCommand('start');
-        setNotice('Starting a recording…');
-      } catch (cause) { setError(`Could not start recording: ${cause instanceof Error ? cause.message : String(cause)}`); }
-      return;
-    }
-    // V records by hand with video of what a call films: the call's window, or the screen only when the person chose that.
-    if (input === 'V') {
-      if (watchOwnership !== 'external') { setCaution('Recording with video needs the background recorder. Press , to start it.'); return; }
-      if (activeBackgroundEntry) { setCaution('Already recording. Video can only start with a new recording.'); return; }
-      try {
-        startRecordingWithVideo();
-        setNotice('Starting a recording with video…');
-      } catch (cause) { setError(`Could not start recording: ${cause instanceof Error ? cause.message : String(cause)}`); }
-      return;
-    }
     // Until recording works, Enter at home asks for the microphone if that is missing, then starts
     // the guided setup; Space still records by hand.
     if (key.return && view === 'live' && !historyOpen && pausedRef.current && !currentMeeting && attentionShown.current.length) {
       if (attentionShown.current.some(needsMicrophone)) askForMicrophone(); else openGuide(false);
       return;
     }
-    if ((input === ' ' || key.return) && view === 'live' && !historyOpen) {
-      // Stopping is never one stray key away: it asks first, as stopping the background recorder does.
-      if (!pausedRef.current) { setConfirmStop({ own: true, ...(/^Live \d/u.test(liveRecordRef.current.title) ? {} : { title: liveRecordRef.current.title }) }); return; }
-      if (pausedRef.current && automaticCandidate) {
-        meetingAutomationController.current.decline();
-        setAutomationPhase(meetingAutomationController.current.state.phase);
-        setAutomaticCandidate(null);
-      }
-      setListeningPaused(!pausedRef.current);
+    // In a window that records by itself, Enter on its live words does what Space does.
+    if (key.return && view === 'live' && !historyOpen && watchOwnership !== 'external') {
+      recordByHand();
       return;
     }
 
@@ -2745,6 +2849,35 @@ export default function App(props: {
       }
     }
   }, { isActive: !aiSetupOpen && !speakerSetupOpen && !settingsOpen && !guideOpen });
+
+  // A newer Seashell is installed: once this window is idle (src/window-update.ts says what that is), it leaves its
+  // place for the launcher and steps aside, and the newer one opens there.
+  useEffect(() => {
+    if (!newer || exitInProgress.current) return;
+    const idle = idleForUpdate({
+      recording: (!paused && !listenerDisabled) || captureSessionStore.current !== null,
+      typing: Boolean(chatInputState || noteInput || draftPrompt || renameState || searchMode),
+      open: Boolean(helpMode || audioHelpOpen || notesSetup || speakerPickerOpen || liveAnswer || draft || briefSheet || comingUpRow !== null
+        || exportMode || confirmTrashId || confirmRewrite || confirmStop || settingsOpen || guideOpen || speakerSetupOpen || aiSetupOpen
+        || automaticCandidate || (watchOwnership === 'external' && backgroundWatch?.phase === 'awaiting-consent')),
+      working: Boolean(processing || exitRequested || observerActiveRef.current || automaticTransition.current || automaticFinishRequested),
+      recordingInView: Boolean(recordingInView),
+      lastKeyUnixMs: lastInputAt.current,
+      nowUnixMs: statusNow,
+    });
+    if (!idle) return;
+    exitInProgress.current = true;
+    isExiting.current = true;
+    const place: WindowPlace = {
+      ...(view === 'record' && selectedRecord ? { meetingId: selectedRecord.id, tab: meetingView } : {}),
+      ...(historyOpen ? { history: true } : {}),
+      ...(RUNNING_VERSION ? { from: RUNNING_VERSION } : {}),
+    };
+    // Without its place the newer window still opens, as a new window would.
+    leavePlace(place);
+    process.exitCode = RELOAD_EXIT_CODE;
+    exit();
+  }, [newer, statusNow]);
 
   // A quiet footer nudge when something needed for recording meetings is broken.
   // What the guided setup just heard outweighs a silent or unconfirmed meeting from before.
@@ -2898,9 +3031,8 @@ export default function App(props: {
   const reading = !historyOpen;
   const hasNotes = Boolean(currentMeeting?.analysis);
   const atHome = view === 'live' && paused && !currentMeeting;
-  // Space records by hand, and stops whatever is recording.
-  const byHand: Hint[] = watchOwnership === 'external' ? activeBackgroundEntry ? [['space', 'stop']] : [['space', 'record'], ['V', 'with video']]
-    : view === 'live' && !historyOpen ? [['space', paused ? 'record' : 'stop']] : [];
+  // Space is said at the title line's right end, on every screen; recording with video is offered where a recording can start.
+  const withVideo: Hint[] = watchOwnership === 'external' && !activeBackgroundEntry ? [['V', 'record with video']] : [];
   const watch: Hint[] = videoAvailable ? [['w', 'watch video']] : [];
   const latest: Hint[] = followLiveTranscript ? [] : [['l', 'latest']];
   const nextMatch: Hint[] = searchHit !== null && matchRows.length > 1 && meetingView === 'transcript'
@@ -2913,16 +3045,15 @@ export default function App(props: {
   const brief: Hint[] = briefable && !recordingInView ? [['b', 'coming up']] : [];
   // One order everywhere: what can be done here, then moving, then Esc. The way back to
   // the meetings comes early, so a narrow window keeps it.
-  const screenHints: Hint[] = atHome && attention.length ? [micToAllow ? ALLOW_MIC : ['Enter', 'guided setup'], ...byHand, ['f', 'import']]
+  const screenHints: Hint[] = atHome && attention.length ? [micToAllow ? ALLOW_MIC : ['Enter', 'guided setup'], ...withVideo, ['f', 'import']]
     : historyOpen && searchQuery.trim() ? visibleEntries.length ? [['Enter', 'read'], ['/', 'search again'], ['Esc', 'clear search'], ['↑↓', 'choose']]
       : [['/', 'search again'], ['Esc', 'clear search']]
-    : historyOpen && !navigationItems.some((item) => item.kind === 'record') ? [...byHand, ...brief, ['f', 'import'], ['/', 'search']]
-    : historyOpen ? [['Enter', 'read'], ...byHand, ...brief, ['/', 'search'], ['f', 'import'], ['↑↓', 'choose']]
+    : historyOpen && !navigationItems.some((item) => item.kind === 'record') ? [...withVideo, ...brief, ['f', 'import'], ['/', 'search']]
+    : historyOpen ? [['Enter', 'read'], ...withVideo, ...brief, ['/', 'search'], ['f', 'import'], ['↑↓', 'choose']]
     // Narrow, a note gives way before the ways back: it still works, and help lists it.
     : currentRecordBusy || showingLiveTranscript ? [
-      ...(activeBackgroundEntry && currentRecordBusy || view === 'live' ? byHand.filter(([key]) => key === 'space') : []),
       ...catchUp, ...latest, ['h', 'meetings'], ...(recordingInView ? [['+', 'note'] as Hint] : []), ['i', 'audio help'], ['↑↓', 'scroll']]
-    : !currentRecord?.transcript.length ? [...byHand, ['h', 'meetings'], ...brief, ['f', 'import']]
+    : !currentRecord?.transcript.length ? [...withVideo, ['h', 'meetings'], ...brief, ['f', 'import']]
     : !currentMeeting ? [...watch, ['h', 'meetings'], ...brief, ['r', 'name speakers'], ['m', 'make it a meeting'], ['c', 'copy'], ['↑↓', 'scroll']]
     : meetingView === 'notes' ? [
       // A call where your side was missing says what to do next, first.
@@ -2970,6 +3101,16 @@ export default function App(props: {
   const readerShown = readerScroll + visibleRows - (currentMeeting && meetingView !== 'transcript' || readerRows[readerScroll]?.heading === undefined ? 0 : 1);
   const readerMore = readerTotal - readerShown > 0 ? `↓ ${readerTotal - readerShown} more` : readerScroll > 0 ? `↑ ${readerScroll} more` : undefined;
   const searchHighlight = meetingView === 'transcript' ? searchQuery : '';
+  const tabLabels: Array<[MeetingView, string]> = [['notes', '1 Notes'], ['transcript', '2 Transcript'], ['chat', '3 Chat']];
+  // ←→ beside the tabs, dim, where the row has room for them and for what is out of view.
+  const tabsWidth = tabLabels.reduce((total, [, label]) => total + Bun.stringWidth(label) + 2, 0) + tabLabels.length - 1;
+  const tabArrows = tabsWidth + 5 + (readerMore ? 2 + Bun.stringWidth(readerMore) : 0) <= contentColumns;
+  // Voices still unnamed after the meeting, said once over its transcript, until they are named.
+  const unnamedLine = unnamedVoices.length > 0 && showSpeakers && (!currentMeeting || meetingView === 'transcript') ? (() => {
+    const one = unnamedVoices.length === 1;
+    const said = `${unnamedVoices.length} ${one ? 'voice' : 'voices'} unnamed · r to name ${one ? 'it' : 'them'}`;
+    return oneRow(unnamedTeach ? `${said} — Seashell will know ${one ? 'it' : 'them'} next time` : said, contentColumns, said);
+  })() : undefined;
   // The title says whether Seashell can record; the body says what is missing, or what happens next.
   const homeMessage = attention.length ? <>
     {attention.map((status) => <Text key={status.id} wrap="truncate-end">
@@ -2999,22 +3140,20 @@ export default function App(props: {
   ) : (
     <Box flexDirection="column" flexGrow={1} minWidth={0} paddingLeft={layout.compact ? 0 : 1} overflow="hidden">
       {currentMeeting && !drawerOnly && (
-        <Box flexShrink={0} marginBottom={1} justifyContent="space-between">
+        <Box flexShrink={0} marginBottom={unnamedLine ? 0 : 1} justifyContent="space-between">
           <Text>
-            {([
-              ['notes', '1 Notes'],
-              ['transcript', '2 Transcript'],
-              ['chat', '3 Chat'],
-            ] as Array<[MeetingView, string]>).map(([candidate, label], index) => (
+            {tabLabels.map(([candidate, label], index) => (
               <React.Fragment key={candidate}>
                 {index > 0 && <Text> </Text>}
                 <Text inverse={meetingView === candidate} bold={meetingView === candidate}>{` ${label} `}</Text>
               </React.Fragment>
             ))}
+            {tabArrows && <Text dimColor>  ← →</Text>}
           </Text>
           {readerMore && <Text dimColor>{readerMore}</Text>}
         </Box>
       )}
+      {unnamedLine && !drawerOnly && <Box flexShrink={0} marginBottom={1}><Text dimColor wrap="truncate-end">{unnamedLine}</Text></Box>}
       <Box ref={transcriptPaneRef} flexGrow={1} minHeight={2} flexDirection="column" overflow="hidden" aria-label="Transcript reader">
         {currentMeeting && meetingView !== 'transcript' ? visibleAuxiliaryMeetingLines.map((line, index) => (
           <Box key={`${meetingView}-${index}`} flexShrink={0} height={1}>
@@ -3083,6 +3222,11 @@ export default function App(props: {
         <Text dimColor={index !== speakerSelection}>“{said}”</Text>
       </Text>;
     })}
+    {/* The invite's people, a number each, as one more way to name the chosen voice. */}
+    {inviteNames.length > 0 && <Box marginTop={1} flexShrink={0} flexWrap="wrap" columnGap={2}>
+      <Text dimColor>From the invite</Text>
+      {inviteNames.map((name, index) => <Text key={name}><Text bold>{index + 1}</Text> {name}</Text>)}
+    </Box>}
     {suggestedFrom.size > 0 && <Box marginTop={1}>
       <Paragraph width={sheetColumns} dimColor text={suggestedFrom.size > 1 ? "Suggested names come from voices you named before, and from Who's who in the notes."
         : suggestedFrom.has('notes') ? "Suggested names come from Who's who in the notes." : 'Suggested names come from voices you named before.'} />
@@ -3115,6 +3259,9 @@ export default function App(props: {
   // Questions and typed answers take the key bar's row. Their keys are never cut.
   const pickedSpeaker = speakerPickerOpen ? currentRecord?.speakers[speakerSelection] : undefined;
   const suggested = pickedSpeaker && nameSuggestion(pickedSpeaker);
+  // A voice, not yours, can take a name from the invite by its number.
+  const fromInvite: Hint[] = inviteNames.length && pickedSpeaker && pickedSpeaker.id !== YOUR_SPEAKER_ID
+    ? [[inviteNames.length === 1 ? '1' : `1–${inviteNames.length}`, 'from the invite']] : [];
   const noteClock = noteInput?.typedAtUnixMs !== undefined && recordingInView
     ? sentenceClock((noteInput.typedAtUnixMs - recordingInView.startedAtUnixMs) / 1000)
     : noteInput?.at !== undefined ? sentenceClock(noteInput.at) : undefined;
@@ -3172,7 +3319,9 @@ export default function App(props: {
   } : undefined;
   const summary = statusProps ? recordingSummary(statusProps) : undefined;
   const quietlyDone = statusProps?.mode === 'ready' && !summary?.alert && summary?.label === 'Saved · transcript ready';
-  const recordingElsewhere = activeBackgroundEntry && backgroundEntry?.id !== activeBackgroundEntry.id ? activeBackgroundEntry : undefined;
+  // A recording runs that this screen is not showing: the recorder's, or this window's own live one.
+  const recordingElsewhere = Boolean(activeBackgroundEntry && backgroundEntry?.id !== activeBackgroundEntry.id)
+    || (watchOwnership !== 'external' && !paused && !listenerDisabled && view !== 'live');
   // Home, before Seashell can record: the title says so, the body says what is missing.
   const settingUp = attention.length > 0 && view === 'live' && statusProps?.mode === 'watching';
   const recordHeading = currentRecord && view === 'record' ? { text: [currentRecord.title, meetingWhen(currentRecord.createdAt),
@@ -3194,9 +3343,10 @@ export default function App(props: {
     : currentMeeting?.status === 'reconciling' || currentMeeting?.status === 'observing' ? { text: 'Writing notes…' } : undefined;
   // Warnings take the title's status slot, most urgent first; nothing adds a row under the title.
   // The slot says only what is wrong; the key that fixes it leads the key bar, and a fix in
-  // Settings opens Settings on the row that fixes it.
+  // Settings opens Settings on the row that fixes it. A recording elsewhere is said dim, beside
+  // the ● and clock at the line's end, and gives way to them.
   const slot: (TitleStatus & { focus?: FeatureId }) | undefined = recordingElsewhere
-    ? { text: '● Another call is recording', short: '● Another call', fix: ['l', 'go to the call'] }
+    ? { text: 'Another call is recording', short: 'Another call', fix: ['l', 'go to the call'] }
     : summary?.alert && !quietlyDone ? summary.alert
     : currentMeeting?.status === 'failed' ? { text: 'Notes failed', color: 'red', fix: ['g', 'retry notes'] }
     : attention[0] && !settingUp ? attentionStatus(attention[0])
@@ -3227,8 +3377,8 @@ export default function App(props: {
   const micHelpTests = finding?.source !== 'computer' && micStatus !== undefined && micStatus.action !== 'allow-microphone' && summary?.alert?.fix !== ALLOW_MIC;
   const sheetHints: Hint[] | undefined = notesSetup ? notesSetup.editing !== undefined ? [['Enter', 'save'], ['Esc', 'cancel']]
       : [...(notesSetup.row === 1 ? [['Enter', 'edit note'] as Hint] : [...write, ['←→', 'change'] as Hint]), ['↑↓', 'choose'], ['Esc', 'back']]
-    : speakerPickerOpen ? suggested ? [['y', 'keep'], ['n', `not ${suggested.name}`], ['Enter', 'rename'], ['↑↓', 'choose'], ['Esc', 'back']]
-      : [['Enter', 'name'], ['↑↓', 'choose'], ['Esc', 'back']]
+    : speakerPickerOpen ? suggested ? [['y', 'keep'], ['n', `not ${suggested.name}`], ...fromInvite, ['Enter', 'rename'], ['↑↓', 'choose'], ['Esc', 'back']]
+      : [...fromInvite, ['Enter', fromInvite.length ? 'type a name' : 'name'], ['↑↓', 'choose'], ['Esc', 'back']]
     : liveAnswer ? liveAnswer.answer || liveAnswer.error ? [...(liveAnswer.answer && !liveAnswer.saved ? [['+', 'save as note'] as Hint] : []),
       ...(sheetScrolls ? [['↑↓', 'scroll'] as Hint] : []), ['Esc', 'back']] : [['Esc', 'cancel']]
     : draft ? draft.result ? [['c', 'copy'], ...(draft.result.kind === 'email' ? [['o', 'open in Mail'] as Hint] : []), ['g', 'write again'],
@@ -3264,6 +3414,19 @@ export default function App(props: {
     </Box>)}
   </Sheet> : null;
   const sheet = helpSheet ?? scrollSheet ?? audioSheet ?? notesSheet ?? speakerSheet ?? comingUpSheet;
+  // What Space does, at the title line's right end on every screen: record by hand, or stop the recording, as its clock runs.
+  // Where Space types, answers a question or belongs to a sheet, only the recording is said. This window's own recording
+  // waits for whatever this window is doing; the background recorder's never does.
+  const recordingSince = watchOwnership === 'external' ? activeBackgroundEntry ? Date.parse(activeBackgroundEntry.createdAt) : undefined
+    : !paused && !listenerDisabled ? liveSessionStartedAt.current ?? statusNow : undefined;
+  const spaceRecords = watchOwnership === 'external' || (watchOwnership !== 'checking' && !listenerDisabled);
+  const asking = Boolean(chatInputState || noteInput || draftPrompt || renameState || searchMode || exportMode || confirmTrashId || confirmRewrite || confirmStop);
+  const recorder = !spaceRecords ? undefined : recorderHint({
+    ...(recordingSince === undefined || Number.isNaN(recordingSince) ? {} : { recording: { clock: recordingClock((statusNow - recordingSince) / 1000) } }),
+    key: !sheet && !asking && (watchOwnership === 'external' || !processing),
+    // The recording on screen is in the title already, its clock and all.
+    inTitle: !sheet && !recordingElsewhere && Boolean(summary && !quietlyDone && !settingUp),
+  });
   // A sheet's name takes the title line, as a screen's does; what is wrong stays in the status slot.
   const sheetName = helpSheet ? 'Keys' : liveAnswer ? liveAnswer.catchUp ? 'Catch up' : 'Your question'
     : draft ? draft.kind === 'email' ? 'Follow-up email' : 'Slack message'
@@ -3277,13 +3440,11 @@ export default function App(props: {
       {sheetName ? <ScreenTitle name={sheetName} keep={briefSheet ? 5 : undefined} status={!slot?.color && sheetScrolls && scrolling
         ? { text: scrolling.scroll + sheetRowCount < scrolling.lines.length ? `↓ ${scrolling.lines.length - scrolling.scroll - sheetRowCount} more` : `↑ ${scrolling.scroll} more` }
         // A brief is for the next meeting, so the title line does not say it twice.
-        : (briefSheet || comingUpSheet) && slot === standing && nextUp ? undefined
-        // Over an answer, the call is still recording, and says so.
-        : slot ?? (liveAnswer && recordingInView ? { text: `● Recording ${recordingClock((statusNow - recordingInView.startedAtUnixMs) / 1000)}` } : undefined)} />
+        : (briefSheet || comingUpSheet) && slot === standing && nextUp ? undefined : slot} recorder={recorder} />
         : <ScreenTitle name={heading.text} bold={Boolean(heading.color)} {...(heading.color ? { color: heading.color } : {})}
           {...(heading.keep ? { keep: heading.keep } : {})}
           {...(summary?.detail && !quietlyDone ? { detail: summary.detail, ...(summary.short ? { short: summary.short } : {}) } : {})}
-          {...(summary?.calm ? { calm: summary.calm } : {})} status={slot} />}
+          {...(summary?.calm ? { calm: summary.calm } : {})} status={slot} recorder={recorder} />}
       {sheet ?? <Box flexDirection="row" flexGrow={1} overflow="hidden">
         {historyOpen && list}
         {!drawerOnly && reader}

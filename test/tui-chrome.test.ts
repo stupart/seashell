@@ -4,7 +4,7 @@ import React from 'react';
 import { render } from 'ink';
 import { Writable } from 'stream';
 import { stripVTControlCharacters } from 'util';
-import { oneRow, Prompt, ScreenTitle, Toast } from '../src/tui-chrome.tsx';
+import { oneRow, Prompt, recorderHint, ScreenTitle, Toast } from '../src/tui-chrome.tsx';
 
 /** The key bar's row on the narrowest window journeys check: 56 columns, less the frame's two. */
 const NARROW = 54;
@@ -82,4 +82,56 @@ test('a calm part of the title is dim, its recording mark red, and the rest in t
   expect(raw).toContain('\x1b[31m●\x1b[39m');
   expect(raw).not.toContain('\x1b[33m');
   expect(raw.match(/\x1b\[31m/gu)).toHaveLength(1);
+});
+
+test('what Space does keeps the title line\'s right end, giving way form by form on a narrower window', async () => {
+  const name = 'Acme discovery call · Nov 28 · 42 min';
+  const recording = recorderHint({ recording: { clock: '12:04' }, key: true });
+  expect(recording).toEqual({ forms: ['● 12:04 · space stop', '● 12:04', '●'], firm: true });
+  expect((await rows(React.createElement(ScreenTitle, { name, keep: 24, recorder: recording }), 100))[0])
+    .toBe(`🐚 Seashell  ${name}${' '.repeat(30)}● 12:04 · space stop`);
+  // Narrow, the meeting's title gives way first, down to the part that must stay.
+  expect((await rows(React.createElement(ScreenTitle, { name, keep: 24, recorder: recording }), 56))[0])
+    .toBe('🐚  Acme discovery call · Nov 28 …  ● 12:04 · space stop');
+  // Beside a warning, a recording says less, but never nothing: the warning keeps its words, the ● its place.
+  const warning = { text: 'Voices not separated', color: 'yellow' as const, fix: [',', 'speaker setup'] as const };
+  expect((await rows(React.createElement(ScreenTitle, { name, keep: 24, recorder: recording, status: warning }), 56))[0])
+    .toBe('🐚  Acme discovery call · Nov …  Voices not separated  ●');
+  // Idle, Space's key gives way to a warning, and a status that only informs gives way to it.
+  const idle = recorderHint({ key: true });
+  expect((await rows(React.createElement(ScreenTitle, { name, keep: 24, recorder: idle, status: warning }), 56))[0])
+    .toBe('🐚  Acme discovery call · Nov 28 …  Voices not separated');
+  // On the call's own screen, its title says the recording: beside a warning, the key never cuts that title further.
+  const onCall = { name: '● Recording 2:00 · Design review', keep: 16, recorder: recorderHint({ recording: { clock: '2:00' }, key: true, inTitle: true }),
+    status: { text: 'Live text paused', color: 'yellow' as const } };
+  expect((await rows(React.createElement(ScreenTitle, onCall), 100))[0]).toEndWith('Live text paused  space stop');
+  expect((await rows(React.createElement(ScreenTitle, onCall), 56))[0]).toBe('🐚  ● Recording 2:00 · Design review    Live text paused');
+  const watching = { name, keep: 24, recorder: idle, status: { text: 'Watching for calls' } };
+  expect((await rows(React.createElement(ScreenTitle, watching), 100))[0]).toEndWith('Watching for calls  space record');
+  expect((await rows(React.createElement(ScreenTitle, watching), 56))[0]).toBe(`🐚  ${name}   space record`);
+});
+
+test('where Space types or a sheet has it, only the recording is said; where the title says the recording, only the key', () => {
+  expect(recorderHint({ recording: { clock: '3:10' }, key: false })).toEqual({ forms: ['● 3:10', '●'], firm: true });
+  expect(recorderHint({ key: false })).toEqual({ forms: [], firm: false });
+  expect(recorderHint({ recording: { clock: '3:10' }, key: true, inTitle: true })).toEqual({ forms: ['space stop'], firm: false });
+  expect(recorderHint({ recording: { clock: '3:10' }, key: false, inTitle: true })).toEqual({ forms: [], firm: false });
+});
+
+test('Space\'s recording is quiet: dim, but for its red ●', async () => {
+  let raw = '';
+  const stdout = Object.assign(new Writable({ write(chunk, _encoding, done) {
+    if (stripVTControlCharacters(chunk.toString()).trim()) raw = chunk.toString();
+    done();
+  } }), { columns: 100, rows: 10 });
+  const level = chalk.level;
+  chalk.level = 3;
+  try {
+    const app = render(React.createElement(ScreenTitle, { name: 'Weekly sync', recorder: recorderHint({ recording: { clock: '0:42' }, key: true }) }),
+      { stdout: stdout as never, debug: true, patchConsole: false, exitOnCtrlC: false });
+    const deadline = Date.now() + 2_000;
+    while (!raw && Date.now() < deadline) await Bun.sleep(10);
+    app.unmount();
+  } finally { chalk.level = level; }
+  expect(raw).toContain('\x1b[31m●\x1b[39m\x1b[2m 0:42 · space stop\x1b[22m');
 });

@@ -14,6 +14,7 @@ import {
 import {
   applySpeakerLabels,
   EvidenceSpeakerLabeler,
+  numberSpeakers,
   type SpeakerLabeler,
   type SpeakerLabelingEvidence,
 } from './speaker-labeling.ts';
@@ -392,13 +393,11 @@ export async function diarizePreparedMedia(
       { roleSpeakers },
     );
 
-    const identities = new Map(diarization.speakers.map((speaker, index) => [speaker.id,
-      speaker.label === speaker.id ? `Speaker ${index + 1}` : speaker.label]));
     let document: StructuredTranscript = {
       speakerAnalysis: { status: 'complete', model: options.model ?? diarization.model ?? diarizationStatus().model,
         detail: 'Voices separated locally. Speaker numbers apply to this recording; names need confirmation.' },
       transcript,
-      speakers: completeSpeakerList(diarization.speakers.map((s) => ({ ...s, label: identities.get(s.id)! })), transcript),
+      speakers: completeSpeakerList(numberSpeakers(diarization.speakers, transcript), transcript),
     };
 
     document = await applySpeakerLabels(
