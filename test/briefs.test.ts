@@ -129,8 +129,10 @@ test('a brief is asked for with the contract\'s shape, saved as Markdown with ci
   expect(markdown).toContain('(acme-call)');
   expect(findBrief(root, next, env)?.path).toBe(brief.path);
   // Coming up says it is ready at once, before the recorder next looks at the calendar.
-  writeNextMeeting(root, { upcoming: next, history: 1 });
-  expect(readComingUp(root, new Date(), env)[0]?.brief).toBe(brief.path);
+  // On the test's own clock, so the made-up meeting never falls into the past.
+  const at = new Date('2026-11-20T14:45:00Z');
+  writeNextMeeting(root, { upcoming: next, history: 1 }, at.getTime());
+  expect(readComingUp(root, at, env)[0]?.brief).toBe(brief.path);
 });
 
 test('nothing to read is said plainly, and an older engine is told to update before anything is sent', async () => {
