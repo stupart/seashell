@@ -206,11 +206,32 @@ export function numberRemoteSpeakers(transcript: readonly TranscriptSegment[]): 
     seconds < STRAY_VOICE_SECONDS && lines <= STRAY_VOICE_LINES;
   const folded = new Set([...heard].some((entry) => !stray(entry)) ? [...heard].filter(stray).map(([id]) => id) : []);
   const numbered = transcript.map((segment) => (folded.has(segment.speaker ?? '') ? { ...segment, speaker: UNKNOWN_REMOTE_SPEAKER } : segment));
-  const inOrder = [...new Set(numbered.toSorted((left, right) => left.start - right.start)
-    .flatMap((segment) => (segment.speaker?.startsWith('REMOTE_') ? [segment.speaker] : [])))];
   let count = 0;
-  const speakers = inOrder.map((id) => ({ id, label: id === UNKNOWN_REMOTE_SPEAKER ? 'Unknown remote speaker' : `Remote speaker ${++count}` }));
+  const speakers = firstSpeechOrder(numbered).filter((id) => id.startsWith('REMOTE_'))
+    .map((id) => ({ id, label: id === UNKNOWN_REMOTE_SPEAKER ? 'Unknown remote speaker' : `Remote speaker ${++count}` }));
   return { transcript: numbered, speakers, folded };
+}
+
+/**
+ * Number an imported file's separated voices "Speaker 1, 2, 3…" in the order
+ * they first speak, as numberRemoteSpeakers does for meetings. A voice with no
+ * words in the transcript (its turns all fell between words, or to the local
+ * channel) takes no number and leaves the speaker table, so the numbers have
+ * no gaps. A label the separation gave, anything but the voice's ID, is kept.
+ */
+export function numberSpeakers(speakers: readonly Speaker[], transcript: readonly TranscriptSegment[]): Speaker[] {
+  const separated = new Map(speakers.map((speaker) => [speaker.id, speaker]));
+  let count = 0;
+  return firstSpeechOrder(transcript).flatMap((id) => {
+    const speaker = separated.get(id);
+    return speaker ? [{ ...speaker, label: speaker.label === speaker.id ? `Speaker ${++count}` : speaker.label }] : [];
+  });
+}
+
+/** Each speaker in the transcript once, by the time of their first line. */
+function firstSpeechOrder(transcript: readonly TranscriptSegment[]): string[] {
+  return [...new Set(transcript.toSorted((left, right) => left.start - right.start)
+    .flatMap((segment) => (segment.speaker ? [segment.speaker] : [])))];
 }
 
 function speakerAt(

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { numberRemoteSpeakers } from '../src/speaker-labeling.ts';
+import { numberRemoteSpeakers, numberSpeakers } from '../src/speaker-labeling.ts';
 import type { TranscriptSegment } from '../src/transcript-types.ts';
 
 const line = (speaker: string, start: number, seconds: number, text = 'Made-up words.'): TranscriptSegment =>
@@ -65,4 +65,25 @@ test("a call's only voices are never strays, however little they said", () => {
   const numbered = numberRemoteSpeakers([line('REMOTE_SPEAKER_00', 0, 1), line('REMOTE_SPEAKER_01', 2, 1), line('REMOTE_UNKNOWN', 4, 20)]);
   expect(numbered.folded.size).toBe(0);
   expect(numbered.speakers.map(({ label }) => label)).toEqual(['Remote speaker 1', 'Remote speaker 2', 'Unknown remote speaker']);
+});
+
+test('an imported file numbers its voices by first speech, and a voice with no words takes no number', () => {
+  const speakers = [
+    { id: 'SPEAKER_00', label: 'SPEAKER_00' },
+    { id: 'SPEAKER_01', label: 'SPEAKER_01' },
+    { id: 'SPEAKER_02', label: 'SPEAKER_02' },
+    { id: 'SPEAKER_03', label: 'Host' },
+  ];
+  // SPEAKER_01's turns all fell between words.
+  expect(numberSpeakers(speakers, [
+    line('SPEAKER_02', 3, 4),
+    line('LOCAL', 8, 2),
+    line('SPEAKER_00', 11, 5),
+    line('SPEAKER_03', 17, 2),
+    line('SPEAKER_02', 20, 3),
+  ])).toEqual([
+    { id: 'SPEAKER_02', label: 'Speaker 1' },
+    { id: 'SPEAKER_00', label: 'Speaker 2' },
+    { id: 'SPEAKER_03', label: 'Host' },
+  ]);
 });
