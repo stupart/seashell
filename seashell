@@ -27,4 +27,28 @@ else
     exit 1
 fi
 
-exec "$BUN" run src/cli.tsx "$@"
+# A command, or anything not opened from Homebrew, runs as bun itself, so signals and exit codes reach it unchanged.
+if [ "$#" -gt 0 ] || [ "$SEASHELL_MANAGED_BY" != "homebrew" ] || [ -z "$SEASHELL_PACKAGE_ROOT" ]; then
+    exec "$BUN" run src/cli.tsx "$@"
+fi
+
+# The app, opened from Homebrew. Once Homebrew installs a newer Seashell, the app steps aside
+# while idle (src/window-update.ts): it leaves its place in SEASHELL_RESUME_FILE and exits 75,
+# and the newer seashell opens in its place, there. In braces, bash reads all of this before it
+# runs any, since an upgrade may replace this file while the app is open.
+{
+    SEASHELL_RESUME_FILE="$(mktemp "${TMPDIR:-/tmp}/seashell-resume.XXXXXX")" || exec "$BUN" run src/cli.tsx
+    export SEASHELL_RESUME_FILE
+    "$BUN" run src/cli.tsx
+    status=$?
+    NEWER="$SEASHELL_PACKAGE_ROOT/../bin/seashell"
+    if [ "$status" -eq 75 ] && [ -x "$NEWER" ]; then
+        SEASHELL_RESUME="$(cat "$SEASHELL_RESUME_FILE" 2>/dev/null)"
+        export SEASHELL_RESUME
+        rm -f "$SEASHELL_RESUME_FILE"
+        unset SEASHELL_RESUME_FILE
+        exec "$NEWER"
+    fi
+    rm -f "$SEASHELL_RESUME_FILE"
+    exit "$status"
+}
