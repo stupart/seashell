@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — honest microphone warnings
+
+- **No more warnings for listening.** "Microphone is quiet", "No clear
+  microphone signal yet", "Computer audio is quiet" and "Your microphone hasn't
+  picked you up for a minute" are gone. Seashell records the raw microphone, so
+  muting in the call app never silenced it, and a quiet room or the other side
+  between talkers is normal.
+- **Said only when it's real:** a microphone that sends no sound at all, not
+  even room noise (muted on the device, unplugged, or the wrong input), is said
+  within 15 seconds of it opening, or after 45 seconds if it goes silent
+  mid-call; one whose level is too low to pick up a voice, after two minutes.
+  You get one notification per meeting. A microphone that stops sending audio
+  is still said at once.
+
 ## Unreleased — film your whole screen, by choice
 
 - **Your whole screen, without asking:** calls can film your whole screen

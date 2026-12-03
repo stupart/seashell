@@ -1,4 +1,4 @@
-import type { CaptureHealthSnapshot, CaptureSourceHealth, CaptureVideoHealth } from './capture-health.ts';
+import { MICROPHONE_FAINT_CODE, MICROPHONE_SILENT_CODE, type CaptureHealthSnapshot, type CaptureSourceHealth, type CaptureVideoHealth } from './capture-health.ts';
 import type { Hint } from './tui-chrome.tsx';
 
 export type RecordingMode = 'watching' | 'awaiting-consent' | 'starting' | 'recording' | 'no-audio' | 'paused' | 'processing' | 'ready' | 'unavailable';
@@ -32,7 +32,9 @@ function stalePcm(source: CaptureSourceHealth, now: number): boolean {
   return now - (source.lastPcmAtUnixMs ?? source.updatedAtUnixMs) > 8000;
 }
 
-const oneSided = (source: CaptureSourceHealth) => source.warnings.some(w => w.kind === 'one-sided' && w.resolvedAtUnixMs === undefined);
+/** The microphone's open warning that it sends no sound at all, or too little for a voice (capture-health.ts). */
+const soundProblem = (source: CaptureSourceHealth) => source.warnings.find(w => w.kind === 'quiet' && w.resolvedAtUnixMs === undefined &&
+  (w.code === MICROPHONE_SILENT_CODE || w.code === MICROPHONE_FAINT_CODE));
 /** What a busy Mac could not keep, in full: "Your Mac was too busy: 12 s of the other side was not recorded." */
 const lostAudio = (health?: CaptureHealthSnapshot): string[] => health
   ? [health.microphone, health.systemAudio].flatMap(source => source.warnings.filter(w => w.kind === 'dropped').map(w => w.message)) : [];
@@ -57,13 +59,15 @@ function sourceLabel(source: CaptureSourceHealth | undefined, finished: boolean,
   if (source.state === 'starting') return 'opening…';
   if (stalePcm(source, now)) return 'signal not updating';
   if (source.lastPcmAtUnixMs === undefined) return 'waiting for audio';
-  if (oneSided(source)) return 'silent — muted or wrong mic?';
+  const problem = soundProblem(source)?.code;
+  if (problem === MICROPHONE_SILENT_CODE) return 'no sound at all — muted on the device, or the wrong input?';
+  if (problem === MICROPHONE_FAINT_CODE) return 'level too low for your voice';
   if (source.state === 'quiet') return 'quiet — check if speaking';
   return source.lastSignalAtUnixMs === undefined ? 'waiting for sound' : 'sound detected';
 }
 /**
  * What audio help leads with during a call: what Seashell observed from the source that needs a look,
- * and from when in the call. "Your mic has sent silence since 1:12."
+ * and from when in the call. "Your mic has sent no sound at all since 1:12."
  */
 export function sourceFinding(health: CaptureHealthSnapshot | undefined, startedAtUnixMs: number | undefined, nowUnixMs = Date.now()):
   { text: string; source: 'microphone' | 'computer' } | undefined {
@@ -76,7 +80,13 @@ export function sourceFinding(health: CaptureHealthSnapshot | undefined, started
       const last = at(source.lastPcmAtUnixMs);
       return last ? `${name} stopped at ${last}.` : `${name} has sent nothing since the call started.`;
     }
-    if (oneSided(source) || source.state === 'quiet') {
+    const problem = soundProblem(source);
+    if (problem) {
+      const since = at(problem.firstAtUnixMs) ?? 'the call started';
+      return problem.code === MICROPHONE_SILENT_CODE ? `${name} has sent no sound at all since ${since}, not even room noise.`
+        : `${name}'s level has been too low for your voice since ${since}.`;
+    }
+    if (source.state === 'quiet') {
       const last = at(source.lastSignalAtUnixMs);
       return last ? `${name} ${silent} since ${last}.` : `${name} ${silent} since the call started.`;
     }
@@ -93,7 +103,7 @@ export function recordingNeedsAttention(health?: CaptureHealthSnapshot, finished
   if (finished && (health.coverage?.yourSideMissing || lostAudio(health).length)) return true;
   return [health.microphone, health.systemAudio].some(source => source.state !== 'disabled' && (
     finished ? source.lastSignalAtUnixMs === undefined || source.warnings.some(w => w.kind === 'unavailable' || w.kind === 'no-audio' || (w.kind === 'reconnecting' && w.resolvedAtUnixMs === undefined))
-      : ['quiet', 'unavailable', 'reconnecting', 'stopped'].includes(source.state) || (source.state === 'receiving' && stalePcm(source, nowUnixMs)) || oneSided(source)
+      : ['quiet', 'unavailable', 'reconnecting', 'stopped'].includes(source.state) || (source.state === 'receiving' && stalePcm(source, nowUnixMs))
   ));
 }
 
@@ -201,11 +211,11 @@ export function recordingSummary(props: RecordingStatusProps): RecordingSummary 
     ...lostAudio(props.health),
   ];
   const lost = Math.round(props.health?.systemAudio.lostSeconds ?? 0);
-  // Not capturing at all is a failure; quiet, one-sided or unconfirmed sound needs a look.
+  // Not capturing at all is a failure; a microphone that sends no sound, or too little, needs a look.
   const failed = (source?: CaptureSourceHealth) => !finished && (source?.state === 'unavailable' || source?.state === 'stopped');
   // One name for a microphone Seashell cannot hear, whether it stopped or sends silence.
-  const micWords = notAllowed ? 'Mic not allowed' : mic.startsWith('quiet') ? 'Mic quiet' : mic === 'your side wasn’t recorded' ? 'Your side not recorded'
-    : finished ? 'Mic interrupted' : 'Mic silent';
+  const micWords = notAllowed ? 'Mic not allowed' : mic.startsWith('level too low') ? 'Mic too quiet' : mic.startsWith('quiet') ? 'Mic quiet'
+    : mic === 'your side wasn’t recorded' ? 'Your side not recorded' : finished ? 'Mic interrupted' : 'Mic silent';
   const computerWords = computer.startsWith('quiet') ? 'Call audio quiet' : finished ? 'Computer audio interrupted' : 'Computer audio silent';
   // A microphone macOS has not allowed is said as such: Enter fixes it, whatever else is wrong.
   const sourceAlert = notAllowed ? micWords : micBad && computerBad ? finished ? 'Audio interrupted' : 'Nothing heard'

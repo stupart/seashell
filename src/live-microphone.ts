@@ -49,6 +49,8 @@ export interface StartMicrophoneOptions {
   readonly minimumChunkMilliseconds?: number;
   readonly onChunk: (chunk: MicrophoneChunk) => void;
   readonly onState: (update: MicrophoneStateUpdate) => void;
+  /** About twice a second: the loudest sample and energy of everything heard since the last, so
+   * nothing between two levels goes unseen (capture-health.ts judges the microphone by them). */
   readonly onLevel?: (level: PcmSignalLevel) => void;
   /** Each attempt's input, once its first samples arrive. */
   readonly onOpened?: (opened: AudioSourceOpened) => void;
@@ -60,7 +62,6 @@ export interface StartMicrophoneOptions {
   readonly commandArgs?: readonly string[];
   /** Deadline for releasing startup and terminating an attempt with no PCM. */
   readonly startupTimeoutMs?: number;
-  readonly quietWarningMs?: number;
   readonly stalledTimeoutMs?: number;
   /** Defaults to unlimited: a meeting keeps trying to recover its microphone. */
   readonly maxRestarts?: number;
@@ -217,14 +218,21 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
   /** Held for a resume: samples are counted, so the clock runs on, but not kept. */
   let paused = false;
   let lastLevelUpdate = 0;
+  /** What arrived since the last level: its loudest sample and energy. */
+  let heardPeak = 0, heardSquares = 0, heardSamples = 0;
+  /** The first byte of a sample the last data ended part-way through; the next opens with its second. */
+  let splitByte: number | undefined;
+  const hear = (sample: number) => {
+    heardPeak = Math.max(heardPeak, Math.abs(sample));
+    heardSquares += sample * sample;
+    heardSamples += 1;
+  };
   let failure: string | undefined;
   let failureReason: MicrophoneAttemptDiagnostic['reason'] = 'process-exit';
   const startupTimeoutMs = options.startupTimeoutMs ?? 8_000;
-  const watchdogTickMs = Math.max(10, Math.min(1000, startupTimeoutMs, options.quietWarningMs ?? 30000, options.stalledTimeoutMs ?? 8000));
+  const watchdogTickMs = Math.max(10, Math.min(1000, startupTimeoutMs, options.stalledTimeoutMs ?? 8000));
   // A late tick is this process lagging, not the microphone stalling (stall-clock.ts).
   const stall = new StallClock(watchdogTickMs, captureStartedAtUnixMs);
-  let lastAudibleAt = captureStartedAtUnixMs;
-  let quietWarning = false;
   let endingForFailure = false;
   let lastOutputAt = Number.NEGATIVE_INFINITY;
   /** Its last audio is still arriving: a stop under way, never killed then. */
@@ -253,15 +261,12 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
       void stopAudioHelper(child, finishing);
       return;
     }
+    // Silence that keeps arriving is not a stall: what it says is judged from its level (capture-health.ts).
     if (silent >= (options.stalledTimeoutMs ?? 8000)) {
       endingForFailure = true;
       failureReason = 'stalled';
       failure = 'Microphone stopped delivering audio. Check Sound → Input and reconnect your microphone.';
       void stopAudioHelper(child, finishing);
-    } else if (!quietWarning && !paused && now - lastAudibleAt >= (options.quietWarningMs ?? 30000)) {
-      quietWarning = true;
-      options.onState({ state: 'active', code: 'microphone_quiet',
-        message: 'No clear microphone signal yet. If you’re speaking, check your selected input, mute control, and input level.' });
     }
   }, watchdogTickMs);
   watchdog.unref();
@@ -276,13 +281,6 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
     const endSeconds = (originOffset + chunk.endFrame * 1_000 / LIVE_CAPTURE_SAMPLE_RATE) / 1_000;
     const level = pcmS16leSignalLevel(chunk.pcm);
     const audible = hasAudiblePcmSignal(chunk.pcm);
-    if (audible) {
-      lastAudibleAt = Date.now();
-      if (quietWarning && !endingForFailure && !requestedStop) {
-        quietWarning = false;
-        options.onState({ state: 'active', message: 'Microphone signal detected' });
-      }
-    }
     const path = writeLivePcmChunk(chunk, 'microphone');
     try {
       options.onChunk(Object.freeze({
@@ -337,10 +335,23 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
       options.onOpened?.(Object.freeze({ reason: attempt === 1 ? 'start' as const : 'restart' as const,
         missing: Object.freeze(['deviceId', 'transport', 'sampleRate', 'bufferFrames'] as const) }));
     }
-    const now = Date.now();
-    if (options.onLevel && !paused && now - lastLevelUpdate >= 500 && data.byteLength >= 2) {
-      lastLevelUpdate = now;
-      options.onLevel(pcmS16leSignalLevel(data.subarray(0, data.byteLength - data.byteLength % 2)));
+    if (options.onLevel) {
+      // Every sample counts toward the next level, so nothing between two levels goes unseen.
+      let offset = 0;
+      if (splitByte !== undefined && data.byteLength > 0) {
+        if (!paused) hear((((data[0]! << 8) | splitByte) << 16) >> 16);
+        offset = 1;
+      }
+      if (paused) offset += (data.byteLength - offset) & ~1;
+      else for (; offset + 1 < data.byteLength; offset += 2) hear(data.readInt16LE(offset));
+      splitByte = offset < data.byteLength ? data[offset] : undefined;
+      const now = Date.now();
+      if (!paused && now - lastLevelUpdate >= 500 && heardSamples > 0) {
+        lastLevelUpdate = now;
+        const rms = Math.sqrt(heardSquares / heardSamples);
+        options.onLevel(Object.freeze({ peak: heardPeak, rms, rmsDbfs: rms === 0 ? Number.NEGATIVE_INFINITY : 20 * Math.log10(rms / 32_768) }));
+        heardPeak = 0; heardSquares = 0; heardSamples = 0;
+      }
     }
     for (const chunk of chunker.append(data)) if (!paused) publish(chunk);
   });
@@ -390,7 +401,7 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
       // What arrived during the pause, still short of a chunk, goes with the pause.
       chunker.flush();
       paused = false;
-      lastAudibleAt = Date.now();
+      heardPeak = 0; heardSquares = 0; heardSamples = 0;
     },
     stop() {
       if (requestedStop) return;

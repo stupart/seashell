@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test';
 import { CaptureHealthTracker, parseCaptureHealth } from '../src/capture-health.ts';
 import { LIVE_TEXT_PAUSED } from '../src/live-text-guard.ts';
-import { captureRecordingMode, recordingNeedsAttention, recordingSummary } from '../src/RecordingStatus.tsx';
+import { captureRecordingMode, recordingNeedsAttention, recordingSummary, sourceFinding } from '../src/RecordingStatus.tsx';
+
+const digitalSilence = { peak: 0, rms: 0, rmsDbfs: -Infinity };
+const quietRoom = { peak: 12, rms: 3, rmsDbfs: -80.8 };
+const talking = { peak: 1000, rms: 100, rmsDbfs: -45 };
 
 test('record intent and helper readiness cannot claim capture before PCM arrives', () => {
   expect(captureRecordingMode()).toBe('starting');
@@ -30,12 +34,25 @@ test('one surviving source is still recording, while complete loss stops the cla
   expect(captureRecordingMode(new CaptureHealthTracker({ microphone: false, systemAudio: false }).snapshot)).toBe('no-audio');
 });
 
-test('quiet PCM remains capture with a caution, without pretending speech was verified', () => {
-  const health = new CaptureHealthTracker({ systemAudio: false, nowUnixMs: 1000, quietAfterMs: 100 });
-  health.pcm('microphone', undefined, false, 1100);
+test('a silent microphone remains capture with a caution, without pretending speech was verified', () => {
+  const health = new CaptureHealthTracker({ systemAudio: false, nowUnixMs: 1000 });
+  for (let time = 1500; time <= 16_500; time += 500) health.pcm('microphone', digitalSilence, undefined, time);
   expect(captureRecordingMode(health.snapshot)).toBe('recording');
-  expect(recordingNeedsAttention(health.snapshot, false, 1100)).toBe(true);
+  expect(recordingNeedsAttention(health.snapshot, false, 16_500)).toBe(true);
   expect(health.snapshot.microphone.lastSignalAtUnixMs).toBeUndefined();
+});
+
+test('listening in a quiet room asks for nothing, however long the others talk', () => {
+  const health = new CaptureHealthTracker({ nowUnixMs: 0 });
+  for (let time = 500; time <= 300_000; time += 500) {
+    health.pcm('microphone', quietRoom, undefined, time);
+    health.pcm('systemAudio', talking, undefined, time);
+  }
+  expect(recordingNeedsAttention(health.snapshot, false, 300_000)).toBe(false);
+  const live = recordingSummary({ mode: 'recording', health: health.snapshot, nowUnixMs: 300_000 });
+  expect(live.alert).toBeUndefined();
+  expect(live.problems).toEqual([]);
+  expect(sourceFinding(health.snapshot, 0, 300_000)).toBeUndefined();
 });
 
 test('stale receiving PCM asks for attention after eight seconds, even after an earlier signal', () => {
@@ -62,14 +79,22 @@ test('a claimed active source without PCM eventually needs attention; disabled s
   expect(recordingNeedsAttention(undefined, false, 90_000)).toBe(false);
 });
 
-test('a one-sided call names the likely cause live, and a saved meeting says your side was not recorded', () => {
+test('a microphone sending no sound names the likely cause live, and a saved meeting says your side was not recorded', () => {
   const health = new CaptureHealthTracker({ nowUnixMs: 0 });
   for (let time = 500; time <= 61_000; time += 500) {
-    health.pcm('microphone', { peak: 1, rms: 1, rmsDbfs: -90 }, undefined, time);
-    health.pcm('systemAudio', { peak: 1000, rms: 100, rmsDbfs: -45 }, undefined, time);
+    health.pcm('microphone', time < 30_000 ? quietRoom : digitalSilence, undefined, time);
+    health.pcm('systemAudio', talking, undefined, time);
   }
-  const live = recordingSummary({ mode: 'recording', health: health.snapshot, nowUnixMs: 61_000 });
-  expect(live.problems[0]).toBe('Microphone: silent — muted or wrong mic? · i audio help');
+  // 30 s of digital silence after the room was heard: a dropout, not yet a dead microphone.
+  expect(recordingNeedsAttention(health.snapshot, false, 61_000)).toBe(false);
+  for (let time = 61_500; time <= 75_000; time += 500) {
+    health.pcm('microphone', digitalSilence, undefined, time);
+    health.pcm('systemAudio', talking, undefined, time);
+  }
+  const live = recordingSummary({ mode: 'recording', health: health.snapshot, nowUnixMs: 75_000 });
+  expect(live.problems[0]).toBe('Microphone: no sound at all — muted on the device, or the wrong input? · i audio help');
+  expect(live.alert).toMatchObject({ text: 'Mic silent', color: 'yellow', fix: ['i', 'mic help'] });
+  expect(sourceFinding(health.snapshot, 0, 75_000)).toEqual({ source: 'microphone', text: 'Your mic has sent no sound at all since 0:30, not even room noise.' });
   // Two audible chunks of 681: something was heard, but not your side of the call.
   const chunk = (trackId: 'microphone' | 'system-audio', index: number, audible: boolean) =>
     ({ trackId, audible, startMs: index * 10_000, endMs: (index + 1) * 10_000 });
@@ -92,14 +117,15 @@ test('the title slot gets the most urgent problem in a few words, its key apart:
   // What is happening keeps the title's own colour: only the alert says something is wrong.
   expect(failing.headline).toStartWith('● Recording');
   expect(failing).not.toHaveProperty('color');
-  // One-sided is attention, not failure.
-  const quiet = new CaptureHealthTracker({ nowUnixMs: 0 });
-  for (let time = 500; time <= 61_000; time += 500) {
-    quiet.pcm('microphone', { peak: 1, rms: 1, rmsDbfs: -90 }, undefined, time);
-    quiet.pcm('systemAudio', { peak: 1000, rms: 100, rmsDbfs: -45 }, undefined, time);
+  // A microphone too faint for a voice is attention, not failure.
+  const faint = new CaptureHealthTracker({ nowUnixMs: 0 });
+  for (let time = 500; time <= 121_000; time += 500) {
+    faint.pcm('microphone', { peak: 5, rms: 1.5, rmsDbfs: -86.8 }, undefined, time);
+    faint.pcm('systemAudio', talking, undefined, time);
   }
-  expect(recordingSummary({ mode: 'recording', health: quiet.snapshot, nowUnixMs: 61_000 }).alert)
-    .toMatchObject({ text: 'Mic silent', color: 'yellow', fix: ['i', 'mic help'] });
+  expect(recordingSummary({ mode: 'recording', health: faint.snapshot, nowUnixMs: 121_000 }).alert)
+    .toMatchObject({ text: 'Mic too quiet', color: 'yellow', fix: ['i', 'mic help'] });
+  expect(sourceFinding(faint.snapshot, 0, 121_000)?.text).toBe('Your mic\'s level has been too low for your voice since 0:00.');
   // A recorder warning is said whole when short, by its first sentence when narrow.
   expect(recordingSummary({ mode: 'watching', warning: 'Meet detection unavailable. Check Speakers.' }))
     .toMatchObject({ headline: 'Ready · watching for calls', alert: { text: 'Meet detection unavailable. Check Speakers', short: 'Meet detection unavailable' } });

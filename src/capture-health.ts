@@ -7,7 +7,10 @@ import type { PcmSignalLevel, SystemAudioStateUpdate } from './live-system-audio
 export type CaptureHealthSource = 'microphone' | 'systemAudio';
 /** `released`: Seashell let go of the source on purpose, as when the call app released its microphone. Not a failure. */
 export type CaptureHealthState = 'starting' | 'receiving' | 'quiet' | 'reconnecting' | 'unavailable' | 'stopped' | 'disabled' | 'released';
-/** one-sided: the others are talking and your microphone hears nothing. dropped: the Mac was too busy to keep some of it. */
+/**
+ * quiet: the microphone sends no sound at all, or too little to hold a voice (MICROPHONE_SILENT_CODE, MICROPHONE_FAINT_CODE).
+ * one-sided: no longer raised; meetings recorded before rc37 may still carry it. dropped: the Mac was too busy to keep some of it.
+ */
 export type CaptureHealthWarningKind = 'quiet' | 'reconnecting' | 'unavailable' | 'no-audio' | 'one-sided' | 'dropped';
 export interface CaptureHealthWarning {
   readonly kind: CaptureHealthWarningKind;
@@ -68,10 +71,37 @@ export interface CaptureHealthSnapshot {
 }
 export type CoverageChunk = Pick<CaptureChunk, 'trackId' | 'audible' | 'startMs' | 'endMs'>;
 
-export const ONE_SIDED_MESSAGE = "Your microphone hasn't picked you up for a minute. Are you muted, or is the wrong mic selected?";
 export const YOUR_SIDE_MISSING_NOTICE = "Your side wasn't recorded. Your microphone picked up almost nothing while the others talked.";
-/** The others count as talking when their audio had sound this recently. */
-const OTHERS_TALKING_MS = 10_000;
+export const MICROPHONE_SILENT_CODE = 'microphone_silent';
+export const MICROPHONE_SILENT_MESSAGE = "Your microphone is sending no sound at all, not even room noise: your side isn't being recorded. Check it isn't muted on the device itself, and the input chosen in Sound → Input.";
+export const MICROPHONE_FAINT_CODE = 'microphone_faint';
+export const MICROPHONE_FAINT_MESSAGE = "Your microphone's level is too low to pick up your voice. Turn up its input level in Sound → Input, or choose another microphone.";
+/**
+ * Silence is never judged as such: listening while the others talk, a quiet
+ * room, and a pause between talkers all sound the same, and Seashell records
+ * the raw microphone, so muting in the call app does not silence it. What a
+ * working microphone never does is go without its room: even at a low input
+ * level it sends a noise floor of a few units from its first second (healthy
+ * calls measured: no second quieter than a peak of 2, no 15 s below 12 of 32,768).
+ * A dead or wrong input, a microphone muted on the device, or the rc32
+ * three-channel fault sends digital silence: every sample within this of zero.
+ */
+const DIGITAL_SILENCE_PEAK = 2;
+/** Digital silence from the moment an input opens for this long: it never worked. */
+export const SILENT_FROM_START_MS = 15_000;
+/** Digital silence for this long once an input has been heard. Healthy calls
+ * had stretches of up to 22 s: a headset changing mode, a device muted for a moment. */
+export const SILENT_AFTER_SOUND_MS = 45_000;
+/** A microphone whose loudest sample stays at or below FAINT_PEAK for this
+ * long is too low for a voice, even with the 30 dB the final pass adds to quiet
+ * audio. Healthy calls' quietest two minutes peaked at 98 or more. */
+export const FAINT_WINDOW_MS = 120_000;
+const FAINT_PEAK = 8;
+/** Either problem ends only once the microphone is heard this clearly, so a
+ * level that hovers near the line is said once, not over and over. */
+const HEARD_CLEARLY_PEAK = 32;
+/** The faint window is kept as the loudest sample of each of these. */
+const FAINT_BUCKET_MS = 10_000;
 /** "A few minutes" of the others talking before a meeting's coverage is judged. */
 const JUDGE_AFTER_OTHERS_SECONDS = 180;
 /** A working microphone hears room sound most of the time: healthy calls measured
@@ -96,19 +126,29 @@ const timestamp = (value: unknown): value is number => Number.isSafeInteger(valu
 const clean = (text: string | undefined, limit = 600): string | undefined => text?.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, limit) || undefined;
 const label = (source: CaptureHealthSource) => source === 'microphone' ? 'Microphone' : 'Computer audio';
 
+/** What the microphone as last opened has sent, for judging it (microphoneProblem). */
+interface MicrophoneInput {
+  /** Its first PCM. */
+  readonly openedAt: number;
+  /** It has sent something above digital silence. */
+  heard: boolean;
+  /** Since when it has sent only digital silence. */
+  silentSince?: number;
+  /** Its loudest sample in each FAINT_BUCKET_MS, over the last FAINT_WINDOW_MS. */
+  readonly loudest: Array<{ readonly at: number; peak: number }>;
+}
+type MicrophoneProblem = 'silent' | 'faint';
+
 /** Bounded in-memory projection. Silence is a caution, never a permission verdict. */
 export class CaptureHealthTracker {
   #value: CaptureHealthSnapshot;
   readonly #startedAt: number;
-  readonly #quietAfterMs: number;
-  readonly #oneSidedAfterMs: number;
-  #microphoneSince?: number;
-  /** When a pause for resume last ended: silence is judged from then, not across the pause. */
-  #resumedAt = 0;
-  constructor(options: { microphone?: boolean; systemAudio?: boolean; nowUnixMs?: number; quietAfterMs?: number; oneSidedAfterMs?: number } = {}) {
+  /** Undefined until the microphone as last opened sends PCM. */
+  #input?: MicrophoneInput;
+  /** What is wrong with the microphone's sound, said until it is heard clearly: kept across a reopened input. */
+  #problem?: MicrophoneProblem;
+  constructor(options: { microphone?: boolean; systemAudio?: boolean; nowUnixMs?: number } = {}) {
     this.#startedAt = options.nowUnixMs ?? Date.now();
-    this.#quietAfterMs = options.quietAfterMs ?? 30_000;
-    this.#oneSidedAfterMs = options.oneSidedAfterMs ?? 60_000;
     const initial = (enabled?: boolean): CaptureSourceHealth => ({ state: enabled === false ? 'disabled' : 'starting', updatedAtUnixMs: this.#startedAt, warnings: [] });
     this.#value = { schemaVersion: 1, updatedAtUnixMs: this.#startedAt, microphone: initial(options.microphone), systemAudio: initial(options.systemAudio) };
   }
@@ -120,10 +160,12 @@ export class CaptureHealthTracker {
       warnings: Object.freeze(value.warnings.map(warning => Object.freeze({ ...warning }))) }) };
     return this.#value;
   }
-  private warn(value: CaptureSourceHealth, kind: CaptureHealthWarningKind, message: string, now: number, code?: string): CaptureSourceHealth {
+  /** `since`: when what is warned about began, for a warning that is new, or back after it was resolved. */
+  private warn(value: CaptureSourceHealth, kind: CaptureHealthWarningKind, message: string, now: number, code?: string, since?: number): CaptureSourceHealth {
     const previous = value.warnings.find(warning => warning.kind === kind);
+    const ongoing = previous && previous.resolvedAtUnixMs === undefined;
     const warning: CaptureHealthWarning = { kind, message: clean(message)!, ...(clean(code, 100) ? { code: clean(code, 100) } : {}),
-      firstAtUnixMs: previous?.firstAtUnixMs ?? now, lastAtUnixMs: now };
+      firstAtUnixMs: ongoing ? previous.firstAtUnixMs : Math.min(now, since ?? previous?.firstAtUnixMs ?? now), lastAtUnixMs: now };
     return { ...value, warnings: [...value.warnings.filter(item => item.kind !== kind), warning] };
   }
   state(source: CaptureHealthSource, update: SystemAudioStateUpdate, nowUnixMs = Date.now()): CaptureHealthSnapshot {
@@ -140,40 +182,65 @@ export class CaptureHealthTracker {
       : update.state === 'starting' && previous.state === 'reconnecting' ? 'reconnecting' : update.state;
     let value: CaptureSourceHealth = { ...previous, state, code, message };
     if (kind) value = this.warn(value, kind, message ?? `${label(source)} ${kind === 'no-audio' ? 'has not supplied audio yet' : kind}.`, now, code);
+    // Each attempt opens the input afresh, and is judged afresh.
+    if (source === 'microphone' && update.state === 'starting') this.#input = undefined;
     return this.set(source, value, now);
   }
+  /**
+   * PCM arrived, with its level: the loudest sample and energy of what
+   * arrived since the last call, or a whole chunk's. The microphone's sound is
+   * judged for what a working microphone never does (microphoneProblem).
+   * Computer audio is never: silence on the other side, between talkers or
+   * before anyone joins, is normal, and its failures are said where they
+   * happen (live-system-audio.ts).
+   */
   pcm(source: CaptureHealthSource, level?: PcmSignalLevel, audible?: boolean, nowUnixMs = Date.now()): CaptureHealthSnapshot {
     const previous = this.#value[source];
     if (previous.state === 'disabled' || previous.state === 'stopped' || previous.state === 'released') return this.#value;
     const now = Math.max(this.#value.updatedAtUnixMs, nowUnixMs);
     // This mirrors only the capture meter's signal floor, not speech recognition.
     const signal = audible === true || (audible === undefined && Boolean(level && level.peak >= 64 && level.rmsDbfs >= -60));
-    const quiet = !signal && now - Math.max(previous.lastSignalAtUnixMs ?? this.#startedAt, this.#resumedAt) >= this.#quietAfterMs;
+    const problem = source === 'microphone' ? this.microphoneProblem(level, audible, now) : undefined;
+    const code = problem === 'silent' ? MICROPHONE_SILENT_CODE : problem === 'faint' ? MICROPHONE_FAINT_CODE : undefined;
+    const message = problem === 'silent' ? MICROPHONE_SILENT_MESSAGE : problem === 'faint' ? MICROPHONE_FAINT_MESSAGE : undefined;
+    // The microphone's own judgement ends its quiet warning; another source's ends with sound.
+    const heard = source === 'microphone' ? !problem : signal;
     let value: CaptureSourceHealth = {
-      ...previous, state: quiet ? 'quiet' : 'receiving', lastPcmAtUnixMs: now,
+      ...previous, state: problem ? 'quiet' : 'receiving', lastPcmAtUnixMs: now,
       ...(signal ? { lastSignalAtUnixMs: now } : {}),
-      code: quiet ? `${source === 'microphone' ? 'microphone' : 'system_audio'}_quiet` : undefined,
-      message: quiet ? `${label(source)} is quiet. This may be silence or mute; check the input if sound is expected.` : undefined,
+      code, message,
       warnings: previous.warnings.map(warning => warning.resolvedAtUnixMs === undefined && !lasting.includes(warning.kind) &&
-        (!untilSignal.includes(warning.kind) || signal) ? { ...warning, resolvedAtUnixMs: now } : warning),
+        (!untilSignal.includes(warning.kind) || heard) ? { ...warning, resolvedAtUnixMs: now } : warning),
     };
-    if (quiet && (previous.state !== 'quiet' || !previous.warnings.some(warning => warning.kind === 'quiet' && warning.resolvedAtUnixMs === undefined))) {
-      value = this.warn(value, 'quiet', value.message!, now, value.code);
+    if (problem && !previous.warnings.some(warning => warning.kind === 'quiet' && warning.code === code && warning.resolvedAtUnixMs === undefined)) {
+      const since = problem === 'silent' ? this.#input?.silentSince : Math.max(this.#input?.openedAt ?? now, now - FAINT_WINDOW_MS);
+      value = this.warn(value, 'quiet', message!, now, code, since);
     }
-    if (source === 'microphone') this.#microphoneSince ??= now;
-    this.set(source, value, now);
-    return this.oneSided(now);
+    return this.set(source, value, now);
   }
-  /** Others talking while your microphone delivers PCM with nothing in it, for
-   * about a minute: muted, or the wrong input. Raised once until you are heard. */
-  private oneSided(now: number): CaptureHealthSnapshot {
-    const mic = this.#value.microphone, others = this.#value.systemAudio;
-    if (mic.warnings.some(warning => warning.kind === 'one-sided' && warning.resolvedAtUnixMs === undefined)) return this.#value;
-    const silentSince = Math.max(mic.lastSignalAtUnixMs ?? 0, this.#microphoneSince ?? now);
-    const delivering = (mic.state === 'receiving' || mic.state === 'quiet') && now - (mic.lastPcmAtUnixMs ?? -Infinity) <= 8_000;
-    const othersTalking = now - (others.lastSignalAtUnixMs ?? -Infinity) <= OTHERS_TALKING_MS;
-    if (!delivering || !othersTalking || now - silentSince < this.#oneSidedAfterMs) return this.#value;
-    return this.set('microphone', this.warn(mic, 'one-sided', ONE_SIDED_MESSAGE, now, 'microphone_one_sided'), now);
+  /**
+   * What is wrong with the microphone's sound, if anything: digital silence
+   * for SILENT_FROM_START_MS from the moment its input opens, or for
+   * SILENT_AFTER_SOUND_MS once it has been heard; or nothing louder than
+   * FAINT_PEAK for FAINT_WINDOW_MS. Either is said until a sample reaches
+   * HEARD_CLEARLY_PEAK, and faint gives way to silent, never back.
+   */
+  private microphoneProblem(level: PcmSignalLevel | undefined, audible: boolean | undefined, now: number): MicrophoneProblem | undefined {
+    const input = this.#input ??= { openedAt: now, heard: false, loudest: [] };
+    const peak = level?.peak ?? (audible === true ? Number.POSITIVE_INFINITY : undefined);
+    // A chunk with no level says nothing about how loud it was.
+    if (peak === undefined) return this.#problem;
+    if (peak > DIGITAL_SILENCE_PEAK) { input.heard = true; input.silentSince = undefined; }
+    else input.silentSince ??= now;
+    const bucket = input.loudest.at(-1);
+    if (bucket && now - bucket.at < FAINT_BUCKET_MS) bucket.peak = Math.max(bucket.peak, peak);
+    else input.loudest.push({ at: now, peak });
+    while (input.loudest.length && now - input.loudest[0]!.at > FAINT_WINDOW_MS + FAINT_BUCKET_MS) input.loudest.shift();
+    if (peak >= HEARD_CLEARLY_PEAK) this.#problem = undefined;
+    const silentFor = input.silentSince === undefined ? 0 : now - input.silentSince;
+    if (silentFor >= (input.heard ? SILENT_AFTER_SOUND_MS : SILENT_FROM_START_MS)) this.#problem = 'silent';
+    else if (!this.#problem && now - input.openedAt >= FAINT_WINDOW_MS && input.loudest.every(bucket => bucket.peak <= FAINT_PEAK)) this.#problem = 'faint';
+    return this.#problem;
   }
   /**
    * Audio the Mac was too busy to keep: the capture helper's ring filled
@@ -193,12 +260,11 @@ export class CaptureHealthTracker {
   }
   /**
    * The recording kept nothing while it waited for the call to resume, and
-   * now keeps it again. Quiet and one-sided are judged from here, as for a
+   * now keeps it again. The microphone's sound is judged from here, as for a
    * fresh start; warnings already raised stay with the meeting.
    */
-  resume(nowUnixMs = Date.now()): CaptureHealthSnapshot {
-    this.#resumedAt = Math.max(this.#value.updatedAtUnixMs, nowUnixMs);
-    this.#microphoneSince = undefined;
+  resume(_nowUnixMs = Date.now()): CaptureHealthSnapshot {
+    this.#input = undefined;
     return this.#value;
   }
   /**
@@ -273,16 +339,20 @@ export function yourSideNotice(coverage: CaptureCoverage | undefined): string | 
 interface WatchEventLike { readonly type: string; readonly sessionId?: string; readonly message?: string }
 
 /**
- * Tells you once per meeting that your side is not being heard. Muting on
- * purpose is normal, so a meeting never gets a second notice, even after a pause.
+ * Tells you once per meeting that your microphone sends no sound at all, or
+ * too little for your voice: your side is not being recorded. Never for
+ * silence, which is only you listening. A meeting never gets a second notice,
+ * even after a pause.
  */
-export function oneSidedNotifier(notify: (message: string) => void): (event: WatchEventLike) => void {
+export function microphoneProblemNotifier(notify: (message: string) => void): (event: WatchEventLike) => void {
   let meeting: string | undefined, notified: string | undefined;
   return (event) => {
     if (event.type === 'meeting.started' || event.type === 'meeting.resumed') meeting = event.sessionId;
-    else if (event.type === 'watch.warning' && meeting !== undefined && notified !== meeting && event.message?.includes(ONE_SIDED_MESSAGE)) {
+    else if (event.type === 'watch.warning' && meeting !== undefined && notified !== meeting) {
+      const message = [MICROPHONE_SILENT_MESSAGE, MICROPHONE_FAINT_MESSAGE].find(problem => event.message?.includes(problem));
+      if (!message) return;
       notified = meeting;
-      notify(ONE_SIDED_MESSAGE);
+      notify(message);
     }
   };
 }

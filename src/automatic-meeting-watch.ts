@@ -732,7 +732,8 @@ export class AutomaticMeetingWatchService {
       draftWarning = warns ? status.detail : undefined;
     };
     let writtenAt = -Infinity, writtenKey: string | undefined;
-    let warnedKey: string | undefined;
+    /** The warnings said and still standing: each is said when it is raised, not again while others come and go. */
+    let warned = new Set<string>();
     const onStatus = (status: DurableLiveCaptureStatus) => {
       latestStatus = status;
       const key = status.health ? captureHealthTransitionKey(status.health) : undefined;
@@ -752,10 +753,11 @@ export class AutomaticMeetingWatchService {
         .flatMap(source => source.warnings.filter(w => w.resolvedAtUnixMs === undefined && w.kind !== 'unavailable')) : [];
       // A loss is said when it first passes the threshold, not again for every second it grows by:
       // its running total is in the meeting's health, and its end total in meeting.capture-finished.
-      const warningKey = JSON.stringify(warnings.map(w => [w.kind, w.code, w.kind === 'dropped' ? undefined : w.message]));
-      if (warnings.length && warningKey !== warnedKey) this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
-        message: warnings.map(w => w.message).join(' ') });
-      warnedKey = warningKey;
+      const said = (w: (typeof warnings)[number]) => JSON.stringify([w.kind, w.code, w.kind === 'dropped' ? undefined : w.message]);
+      const raised = warnings.filter(w => !warned.has(said(w)));
+      if (raised.length) this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
+        message: raised.map(w => w.message).join(' ') });
+      warned = new Set(warnings.map(said));
     };
     try {
       capture = this.#dependencies.startCapture({
