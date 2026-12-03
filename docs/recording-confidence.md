@@ -15,18 +15,36 @@ Four independent signals explain what is happening:
 | Audio saved through | Latest end time of a successfully committed chunk on either track | Both tracks may not have continuous coverage through that time |
 | Draft status | Waiting, transcribing, live, delayed, or stopped | A delayed draft does not mean recording has stopped |
 
-A quiet source may reflect silence, a mute control, or the wrong input. It is a
-reason to check when speech is expected, not an inferred permission failure.
-Nonquiet signal detection also cannot establish that the intended person's
-words were recorded. The final transcript and, when necessary, retained audio
-remain the evidence to review.
+Silence is never a warning: listening while the others talk, a quiet room, and
+a pause between talkers sound the same, and Seashell records the raw microphone,
+so muting in the call app does not silence it. Computer audio is never judged by
+its sound at all. The microphone is `quiet` only for what a working microphone
+never does: digital silence (every sample within 2 of zero, not even room noise)
+for 15 s from the moment its input opens, or 45 s once it has been heard; or
+nothing louder than 8 of 32,768 for two minutes, too low for a voice. Either is
+said until the microphone is heard clearly, and the background recorder sends
+one notification per meeting. Healthy calls measured no second quieter than a
+peak of 2, dropouts of up to 22 s (a headset changing mode), and no two minutes
+quieter than a peak of 98. Nonquiet signal detection also cannot establish that
+the intended person's words were recorded. The final transcript and, when
+necessary, retained audio remain the evidence to review.
+
+The microphone records the input the call app records from, when one reading
+of the meeting signals names exactly one device for the call's processes
+(Safari's is `com.apple.WebKit.GPU`) and it is not the default input; on any
+doubt, the default input. Mid-call it follows only a change every reading has
+shown for 10 s, at most once a minute, opening the new input before letting the
+old one go. Health keeps the input and why (`microphone.device`), the capture
+journal each change (`microphone.input`). `meeting.microphone.followCall: false`
+keeps the default input.
 
 ## Persistence and recovery
 
 Each capture has a private `capture-health.json` sidecar. It records current
 source states, last PCM and nonquiet-signal times, and a bounded set of warnings.
 There is at most one warning per kind per source: quiet, reconnecting,
-unavailable, and no audio. A repeated warning retains the first occurrence and
+unavailable, no audio, and dropped (meetings recorded before rc37 may also carry
+one-sided). A repeated warning retains the first occurrence and
 latest diagnostic; recovery adds a resolved time. This is a compact health
 summary, not an attempt-by-attempt log. Microphone retry messages include the
 attempt, exit/signal information, and bounded recorder diagnostics. A failing

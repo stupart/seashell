@@ -6,6 +6,11 @@ private struct InputProcess: Codable {
     let pid: Int32
     let bundleId: String
     let name: String
+    /// The input devices the process records from, by Core Audio UID: so a
+    /// recording can take the microphone its call uses. A call app's voice
+    /// processing records through an aggregate device, named here by its
+    /// input sub-devices. Absent when Core Audio could not list or name them all.
+    let inputDeviceUids: [String]?
 }
 
 private struct SignalSnapshot: Codable {
@@ -17,13 +22,18 @@ private struct SignalSnapshot: Codable {
     /// microphone, so its absence proves nothing.
     let complete: Bool
     let frontmostBundleId: String?
+    /// The Mac's default input device, by UID; absent when it could not be read.
+    let defaultInputDeviceUid: String?
     let inputProcesses: [InputProcess]
 }
 
-private func propertyAddress(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+private func propertyAddress(
+    _ selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress(
         mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
+        mScope: scope,
         mElement: kAudioObjectPropertyElementMain
     )
 }
@@ -68,6 +78,78 @@ private func stringProperty(
     return value as String
 }
 
+private func objectListProperty(
+    _ objectID: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+) -> [AudioObjectID]? {
+    var address = propertyAddress(selector, scope: scope)
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(objectID, &address, 0, nil, &dataSize) == noErr else {
+        return nil
+    }
+    var ids = [AudioObjectID](
+        repeating: 0,
+        count: Int(dataSize) / MemoryLayout<AudioObjectID>.size
+    )
+    guard !ids.isEmpty else { return [] }
+    guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &dataSize, &ids) == noErr else {
+        return nil
+    }
+    return Array(ids.prefix(Int(dataSize) / MemoryLayout<AudioObjectID>.size))
+}
+
+private func hasInputStreams(_ deviceID: AudioObjectID) -> Bool {
+    var address = propertyAddress(kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+    var dataSize: UInt32 = 0
+    return AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr && dataSize > 0
+}
+
+/// A device's UID. An aggregate device, as a call app's voice processing
+/// builds, is named by the sub-devices it takes input from.
+private func inputDeviceUIDs(_ deviceID: AudioObjectID) -> [String]? {
+    guard uint32Property(deviceID, selector: kAudioObjectPropertyClass) == kAudioAggregateDeviceClassID else {
+        return stringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID).map { [$0] }
+    }
+    guard let subdevices = objectListProperty(deviceID, selector: kAudioAggregateDevicePropertyActiveSubDeviceList) else {
+        return nil
+    }
+    var uids: [String] = []
+    for subdevice in subdevices where hasInputStreams(subdevice) {
+        guard let uid = stringProperty(subdevice, selector: kAudioDevicePropertyDeviceUID) else { return nil }
+        uids.append(uid)
+    }
+    return uids.isEmpty ? nil : uids
+}
+
+/// The input devices a process records from, or nil when any of them cannot be named.
+@available(macOS 14.2, *)
+private func processInputDeviceUIDs(_ processID: AudioObjectID) -> [String]? {
+    guard let devices = objectListProperty(
+        processID,
+        selector: kAudioProcessPropertyDevices,
+        scope: kAudioObjectPropertyScopeInput
+    ) else {
+        return nil
+    }
+    var uids: [String] = []
+    for device in devices {
+        guard let named = inputDeviceUIDs(device) else { return nil }
+        for uid in named where !uids.contains(uid) { uids.append(uid) }
+    }
+    return uids
+}
+
+private func defaultInputDeviceUID() -> String? {
+    guard let deviceID = uint32Property(
+        AudioObjectID(kAudioObjectSystemObject),
+        selector: kAudioHardwarePropertyDefaultInputDevice
+    ), deviceID != kAudioObjectUnknown else {
+        return nil
+    }
+    return stringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID)
+}
+
 private func audioInputProcesses() -> (processes: [InputProcess], complete: Bool) {
     guard #available(macOS 14.2, *) else { return ([], true) }
     var address = propertyAddress(kAudioHardwarePropertyProcessObjectList)
@@ -105,7 +187,8 @@ private func audioInputProcesses() -> (processes: [InputProcess], complete: Bool
         return InputProcess(
             pid: pid,
             bundleId: bundleId,
-            name: application?.localizedName ?? ""
+            name: application?.localizedName ?? "",
+            inputDeviceUids: processInputDeviceUIDs(objectID)
         )
     }
     return (processes, complete)
@@ -125,6 +208,7 @@ private func currentSnapshot() -> SignalSnapshot {
         supported: supported,
         complete: input.complete,
         frontmostBundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+        defaultInputDeviceUid: defaultInputDeviceUID(),
         inputProcesses: input.processes
     )
 }

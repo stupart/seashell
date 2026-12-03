@@ -2,8 +2,9 @@ import { test, expect } from 'bun:test';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { CaptureHealthTracker } from '../src/capture-health.ts';
 import { startMicrophoneCapture, type MicrophoneStateUpdate } from '../src/live-microphone.ts';
-import type { SystemAudioStateUpdate } from '../src/live-system-audio.ts';
+import type { PcmSignalLevel, SystemAudioStateUpdate } from '../src/live-system-audio.ts';
 
 const until = async (check: () => boolean) => {
   const end = Date.now() + 2500;
@@ -11,21 +12,25 @@ const until = async (check: () => boolean) => {
   expect(check()).toBe(true);
 };
 
-test('quiet microphone warns while PCM still arrives and clears when speech returns', async () => {
-  const states: SystemAudioStateUpdate[] = [];
+test('levels carry the loudest sample of everything heard between them, even one sample split across two writes', async () => {
+  const levels: PcmSignalLevel[] = [];
+  // A tenth of a second of digital silence, one sample of 777, then a floor of 5, written in odd-sized
+  // pieces: the 777's two bytes arrive in separate writes, and every write after starts mid-sample.
   const capture = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(),
     command: process.execPath, commandArgs: ['-e', `
-const started=Date.now();
-setInterval(()=>{const pcm=Buffer.alloc(3200);if(Date.now()-started>230)for(let i=0;i<pcm.length;i+=2)pcm.writeInt16LE(i%4?500:-500,i);process.stdout.write(pcm)},20);
-`], maxRestarts: 0, quietWarningMs: 90, stalledTimeoutMs: 1500,
-    chunkMilliseconds: 100, minimumChunkMilliseconds: 20,
-    onState: (state) => states.push(state), onChunk: (chunk) => rmSync(chunk.path),
+const samples=new Int16Array(48000).fill(5);samples.fill(0,0,1600);samples[1600]=777;
+const bytes=Buffer.from(samples.buffer);const sizes=[3201,1,3199];let at=0,i=0;
+const timer=setInterval(()=>{const size=sizes[i++%3];process.stdout.write(bytes.subarray(at,at+size));at+=size;if(at>=bytes.length)clearInterval(timer)},20);
+setInterval(()=>{},1000);
+`], maxRestarts: 0, stalledTimeoutMs: 2000, chunkMilliseconds: 100, minimumChunkMilliseconds: 20,
+    onState: () => {}, onChunk: (chunk) => rmSync(chunk.path), onLevel: (level) => levels.push(level),
   });
   try {
-    await until(() => states.some((s) => s.code === 'microphone_quiet'));
-    await until(() => states.at(-1)?.state === 'active' && states.at(-1)?.code === undefined);
+    await until(() => levels.length >= 2);
   } finally { capture.stop(); await capture.done; }
-  expect(states.at(-1)?.state).toBe('stopped');
+  // One write in many held it, split at that, yet a level said so; and no sample was misread.
+  expect(levels.filter((level) => level.peak === 777)).toHaveLength(1);
+  expect(levels.every((level) => [0, 5, 777].includes(level.peak))).toBe(true);
 });
 
 test('stalled capture retries within a bound and preserves a fresh clock for each attempt', async () => {
@@ -121,22 +126,44 @@ test('unexpected signal termination remains explicit even with recorder stderr',
   } finally { capture.stop(); await capture.done; }
 });
 
-test('ordinary silent PCM warns without restarting or claiming a permission failure', async () => {
+test('silent PCM that keeps arriving is neither a stall nor a restart; what it says is judged from its levels', async () => {
   const states: MicrophoneStateUpdate[] = [];
+  const health = new CaptureHealthTracker({ systemAudio: false });
   const capture = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(),
     command: process.execPath, commandArgs: ['-e', 'setInterval(()=>process.stdout.write(Buffer.alloc(3200)),20)'],
-    maxRestarts: 2, quietWarningMs: 70, stalledTimeoutMs: 1000,
+    maxRestarts: 2, stalledTimeoutMs: 300,
     chunkMilliseconds: 100, minimumChunkMilliseconds: 20,
-    onState: state => states.push(state), onChunk: chunk => rmSync(chunk.path),
+    onState: state => { states.push(state); health.state('microphone', state); },
+    onLevel: level => health.pcm('microphone', level), onChunk: chunk => rmSync(chunk.path),
   });
   try {
-    await until(() => states.some(state => state.code === 'microphone_quiet'));
+    await until(() => states.some(state => state.state === 'active'));
     const child = capture.process;
-    await Bun.sleep(200);
+    await Bun.sleep(900);
     expect(capture.process).toBe(child);
-    expect(states.filter(state => state.code === 'microphone_quiet')).toHaveLength(1);
-    expect(states.some(state => state.diagnostic || state.code === 'microphone_reconnecting')).toBe(false);
-    expect(states.find(state => state.code === 'microphone_quiet')?.message).not.toMatch(/permission|recognized/iu);
+    expect(states.every(state => state.code === undefined && !state.diagnostic)).toBe(true);
+    // Under a second of digital silence is no warning yet (SILENT_FROM_START_MS), but its level is known.
+    expect(health.snapshot.microphone).toMatchObject({ state: 'receiving', warnings: [] });
+  } finally { capture.stop(); await capture.done; }
+});
+
+test('a microphone that disappears is said at once, as stopped, then reconnecting', async () => {
+  const states: MicrophoneStateUpdate[] = [];
+  const health = new CaptureHealthTracker({ systemAudio: false });
+  // Sends a noise floor, then nothing: the device was unplugged and its recorder hears no more.
+  const capture = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(),
+    command: process.execPath, commandArgs: ['-e', `
+let sent=0;const timer=setInterval(()=>{const pcm=Buffer.alloc(3200);for(let i=0;i<pcm.length;i+=2)pcm.writeInt16LE(i%8?6:-9,i);process.stdout.write(pcm);if(++sent===10)clearInterval(timer)},20);
+setInterval(()=>{},1000);
+`], maxRestarts: 1, restartDelayMs: 5_000, stalledTimeoutMs: 150, chunkMilliseconds: 100, minimumChunkMilliseconds: 20,
+    onState: state => { states.push(state); health.state('microphone', state); },
+    onLevel: level => health.pcm('microphone', level), onChunk: chunk => rmSync(chunk.path),
+  });
+  try {
+    await until(() => states.some(state => state.code === 'microphone_reconnecting'));
+    expect(states.find(state => state.code === 'microphone_reconnecting')?.message).toContain('Microphone stopped delivering audio');
+    expect(health.snapshot.microphone.state).toBe('reconnecting');
+    expect(health.snapshot.microphone.warnings).toEqual([expect.objectContaining({ kind: 'reconnecting', code: 'microphone_reconnecting' })]);
   } finally { capture.stop(); await capture.done; }
 });
 
@@ -200,3 +227,23 @@ test('a never-PCM child ignoring normal termination is forcibly bounded', async 
     expect(states.at(-1)?.diagnostic).toMatchObject({ reason: 'startup-timeout', signal: 'SIGKILL' });
   } finally { capture.stop(); await capture.done; }
 }, 12_000);
+
+test('a recorder that fails on the input it was asked for retries on the default input, and says so once', async () => {
+  let fallbacks = 0;
+  const failing = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(), deviceUid: 'Made-Up-Mic:1',
+    command: process.execPath, commandArgs: ['-e', 'process.exit(1)'], maxRestarts: 2, restartDelayMs: 10,
+    onState: () => {}, onChunk: chunk => rmSync(chunk.path), onDeviceFallback: () => { fallbacks++; } });
+  await failing.done;
+  expect(fallbacks).toBe(1);
+  // macOS refusing the microphone is the helper's permission, not the device's.
+  let refusedFallbacks = 0;
+  const states: MicrophoneStateUpdate[] = [];
+  const refused = startMicrophoneCapture({ sessionStartedAtUnixMs: Date.now(), deviceUid: 'Made-Up-Mic:1',
+    command: process.execPath, commandArgs: ['-e', 'process.exit(77)'], permissionRecheckMs: 10,
+    onState: state => states.push(state), onChunk: chunk => rmSync(chunk.path), onDeviceFallback: () => { refusedFallbacks++; } });
+  try {
+    await until(() => states.some(state => state.code === 'microphone_permission'));
+    await Bun.sleep(100);
+    expect(refusedFallbacks).toBe(0);
+  } finally { refused.stop(); await refused.done; }
+});

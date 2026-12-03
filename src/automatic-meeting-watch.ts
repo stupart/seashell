@@ -14,9 +14,11 @@ import { writeBackgroundWatchStatus, writeRecordingState } from './background-wa
 import { startBackgroundLiveTranscript, type BackgroundLiveTranscriptHandle, type BackgroundLiveTranscriptStatus } from './background-live-transcript.ts';
 import type { CommittedCaptureChunk } from './capture-session.ts';
 import { captureHealthTransitionKey } from './capture-health.ts';
+import { CallMicrophoneFollower, readCallMicrophone, startingCallMicrophone } from './call-microphone.ts';
 import { createTranscriptRecord } from './transcript-record.ts';
 import {
   briefsEnabled,
+  followCallMicrophone,
   loadConfig,
   resolveLibraryDir,
   resolveMeetingRoute,
@@ -189,6 +191,8 @@ interface ActiveMeeting {
   readonly directory: string;
   readonly startedAt: Date;
   readonly draft?: BackgroundLiveTranscriptHandle;
+  /** Follows the call's microphone through the call, unless settings turned it off (call-microphone.ts). */
+  readonly callMicrophone?: CallMicrophoneFollower;
 }
 
 /** A stopped meeting whose final pass waits briefly in case the call resumes. */
@@ -241,6 +245,8 @@ export class AutomaticMeetingWatchService {
   #othersListening?: boolean;
   /** Since when another app has held it. */
   #othersListeningSinceUnixMs?: number;
+  /** The last reading of the meeting signals, for the microphone a recording starts with. */
+  #signals?: MeetingSignalSnapshot;
 
   constructor(options: AutomaticMeetingWatchOptions = {}) {
     this.#config = options.config ?? loadConfig();
@@ -302,6 +308,7 @@ export class AutomaticMeetingWatchService {
       snapshot = { schemaVersion: 1, capturedAtUnixMs: now.getTime(), supported: false, inputProcesses: [] };
     }
     this.observeMicrophone(snapshot, detectorTimedOut, now);
+    this.#signals = snapshot;
     const meetBrowser = browser && browser !== 'off' ? browser : undefined;
     const skipMeet = meetBrowser !== undefined && !this.meetCallPossible(snapshot, now);
     const probing = meetBrowser !== undefined && !skipMeet;
@@ -342,6 +349,7 @@ export class AutomaticMeetingWatchService {
     const heldCall = !followed && this.#parked?.open ? this.#parked.candidate : undefined;
     this.followMicrophone(callReleasedMicrophone(followed ?? heldCall, candidate, snapshot),
       heldCall ? followedCallUnobserved(heldCall, candidate, snapshot) : unobserved, action.kind === 'finish');
+    this.followCallMicrophone(followed, snapshot, now);
     this.guardLiveText(now, detectorTimedOut || meetTimedOut);
     if (action.kind === 'suggest') {
       this.#consentId = randomUUID();
@@ -446,6 +454,19 @@ export class AutomaticMeetingWatchService {
     if (this.#microphoneLetGo >= 2) capture.releaseMicrophone?.();
     // Held open, it opens again only once the call is back (start).
     else if (this.#active) capture.reopenMicrophone?.();
+  }
+
+  /**
+   * Mid-call, the recording's microphone moves to the call's only once the
+   * call has clearly moved, and never in its end grace (call-microphone.ts).
+   * The new one opens before the old one closes: no audio is lost to it.
+   */
+  private followCallMicrophone(followed: MeetingCandidate | undefined, snapshot: MeetingSignalSnapshot, now: Date): void {
+    const active = this.#active;
+    if (!active?.callMicrophone || !active.capture.switchMicrophone || this.#controller.state.phase !== 'recording') return;
+    const change = active.callMicrophone.observe(readCallMicrophone(followed, snapshot),
+      active.capture.health?.microphone.device?.uid, now.getTime());
+    if (change) active.capture.switchMicrophone(change);
   }
 
   /**
@@ -731,8 +752,12 @@ export class AutomaticMeetingWatchService {
         at: this.#dependencies.now().toISOString(), message: status.detail });
       draftWarning = warns ? status.detail : undefined;
     };
+    // The microphone the call records from, when one reading says so for sure; else the default.
+    const followCall = followCallMicrophone(this.#config);
+    const microphoneChoice = startingCallMicrophone(candidate, this.#signals, followCall);
     let writtenAt = -Infinity, writtenKey: string | undefined;
-    let warnedKey: string | undefined;
+    /** The warnings said and still standing: each is said when it is raised, not again while others come and go. */
+    let warned = new Set<string>();
     const onStatus = (status: DurableLiveCaptureStatus) => {
       latestStatus = status;
       const key = status.health ? captureHealthTransitionKey(status.health) : undefined;
@@ -752,10 +777,11 @@ export class AutomaticMeetingWatchService {
         .flatMap(source => source.warnings.filter(w => w.resolvedAtUnixMs === undefined && w.kind !== 'unavailable')) : [];
       // A loss is said when it first passes the threshold, not again for every second it grows by:
       // its running total is in the meeting's health, and its end total in meeting.capture-finished.
-      const warningKey = JSON.stringify(warnings.map(w => [w.kind, w.code, w.kind === 'dropped' ? undefined : w.message]));
-      if (warnings.length && warningKey !== warnedKey) this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
-        message: warnings.map(w => w.message).join(' ') });
-      warnedKey = warningKey;
+      const said = (w: (typeof warnings)[number]) => JSON.stringify([w.kind, w.code, w.kind === 'dropped' ? undefined : w.message]);
+      const raised = warnings.filter(w => !warned.has(said(w)));
+      if (raised.length) this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
+        message: raised.map(w => w.message).join(' ') });
+      warned = new Set(warnings.map(said));
     };
     try {
       capture = this.#dependencies.startCapture({
@@ -768,6 +794,7 @@ export class AutomaticMeetingWatchService {
         ? this.#config.meeting?.speakerBrowser : 'off',
       // The call's window, or what `seashell record --video` asked for.
       video: meetingVideoRequest(this.#config, candidate),
+      microphoneChoice,
       onStatus,
       onCommittedChunk: (chunk) => {
         if (draft) draft.enqueue(chunk);
@@ -839,7 +866,8 @@ export class AutomaticMeetingWatchService {
     } catch {
       onDraftStatus({ stage: 'delayed', detail: 'Live transcript could not start. Audio is saved for final transcription.', queueDepth: 0 });
     } finally { initializingDraft = false; pendingDraftChunks.length = 0; }
-    this.#active = { candidate, capture, directory, startedAt, ...(draft ? { draft } : {}) };
+    this.#active = { candidate, capture, directory, startedAt, ...(draft ? { draft } : {}),
+      ...(followCall ? { callMicrophone: new CallMicrophoneFollower() } : {}) };
     this.#microphoneLetGo = 0;
     // At once, not at the next poll: a final pass already running stops where it stands.
     this.#dependencies.heavyWork.hold();
@@ -888,8 +916,8 @@ export class AutomaticMeetingWatchService {
    */
   private resumeHeld(resumed: ParkedMeeting, candidate: MeetingCandidate, now: Date): boolean {
     this.#parked = undefined;
-    const { capture, directory, startedAt, draft } = resumed;
-    this.#active = { candidate, capture, directory, startedAt, ...(draft ? { draft } : {}) };
+    const { capture, directory, startedAt, draft, callMicrophone } = resumed;
+    this.#active = { candidate, capture, directory, startedAt, ...(draft ? { draft } : {}), ...(callMicrophone ? { callMicrophone } : {}) };
     this.#microphoneLetGo = 0;
     this.#dependencies.heavyWork.hold();
     capture.resume?.();

@@ -3,7 +3,7 @@ import { checkMeetConnection, requestMeetAccessibilityPermission, meetPermission
 import { microphonePermission, microphoneStartNotifier, microphoneUpdateNotice } from './microphone-permission.ts';
 import { calendarPermission } from './calendar-permission.ts';
 import { readFeatureStatuses, renderFeatureStatusTable } from './feature-status.ts';
-import { oneSidedNotifier } from './capture-health.ts';
+import { microphoneProblemNotifier } from './capture-health.ts';
 import { runMeetingsMcpServer } from './meetings-mcp.ts';
 import { addMeetingNote, carryCaptureNotes, recordingBundle, noteAtMoment, writeNoteCommand } from './owner-notes.ts';
 import { installMeetingsMcp } from './mcp-install.ts';
@@ -875,7 +875,7 @@ async function executeMeeting(command: MeetingCommand): Promise<number> {
     }
     case 'watch': {
       const once = command.action.once;
-      const notifyOneSided = oneSidedNotifier(notify);
+      const notifyMicrophoneProblem = microphoneProblemNotifier(notify);
       const notifyMicrophone = microphoneStartNotifier(notify);
       // A new Seashell Microphone copy macOS has not decided on would ask mid-call: ask now, at a calm moment.
       if (process.env.XPC_SERVICE_NAME === SEASHELL_LAUNCH_AGENT_LABEL && !once) {
@@ -943,7 +943,7 @@ async function executeMeeting(command: MeetingCommand): Promise<number> {
           ...(!once ? { dependencies: { askToRecord: askToRecordWithDialog, notify } } : {}),
           onEvent: (event) => {
             // Like the dialog, the notice is for someone at the Mac, not a one-shot check.
-            if (!once) { notifyOneSided(event); notifyMicrophone(event); notifyScreenFilmed(event); }
+            if (!once) { notifyMicrophoneProblem(event); notifyMicrophone(event); notifyScreenFilmed(event); }
             // The same warning at most once per 10 minutes, with how often it recurred.
             let repeats = 0;
             if (event.type === 'watch.warning') {
