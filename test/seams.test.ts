@@ -108,6 +108,31 @@ test('self-identification and peer handoffs resolve only roster names', async ()
   ]);
 });
 
+test('an invitee listed only by address never becomes a name, and still makes a shared first name ambiguous', async () => {
+  const document: StructuredTranscript = {
+    transcript: [
+      { start: 0, end: 2, speaker: 'SPEAKER_00', text: 'Over to Sam.' },
+      { start: 2, end: 5, speaker: 'SPEAKER_01', text: 'Thanks. The numbers are in.' },
+      { start: 5, end: 7, speaker: 'SPEAKER_00', text: 'Robin, can you take the next one?' },
+      { start: 7, end: 9, speaker: 'SPEAKER_02', text: 'Sure.' },
+    ],
+    speakers: [
+      { id: 'SPEAKER_00', label: 'SPEAKER_00' },
+      { id: 'SPEAKER_01', label: 'Remote speaker 1' },
+      { id: 'SPEAKER_02', label: 'Remote speaker 2' },
+    ],
+  };
+  const labeled = await applySpeakerLabels(document, new EvidenceSpeakerLabeler(), {
+    attendees: [
+      { name: 'sam@example.com', email: 'sam@example.com' },
+      { name: 'robin@example.com', email: 'robin@example.com' },
+      { name: 'Robin Vale', email: 'rvale@example.org' },
+    ],
+    screenshots: [],
+  });
+  expect(labeled.speakers).toEqual(document.speakers);
+});
+
 test('ambiguous roster aliases and conflicting evidence stay anonymous', async () => {
   const document: StructuredTranscript = {
     transcript: [

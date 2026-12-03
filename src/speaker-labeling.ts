@@ -111,11 +111,18 @@ function attendeeAliases(attendees: MeetAttendee[]): Map<string, string> {
     add(normalized.split(' ')[0] ?? '', name);
   }
 
+  // An invitee with no display name is listed by address. It still makes a
+  // first name it shares ambiguous, but an address is never a speaker's name:
+  // "over to Sam" once labelled the next voice "sam@example.com".
   return new Map(
     [...candidates]
-      .filter(([, names]) => names.size === 1)
+      .filter(([, names]) => names.size === 1 && !emailAddress([...names][0]!))
       .map(([alias, names]) => [alias, [...names][0]!] as const),
   );
+}
+
+function emailAddress(name: string): boolean {
+  return /^[^\s@]+@[^\s@]+$/u.test(name);
 }
 
 /** A label that numbers a voice rather than naming a person. */
