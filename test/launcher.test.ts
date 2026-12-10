@@ -22,6 +22,7 @@ beforeEach(() => {
   writeFileSync(join(root, 'bin', 'bun'), `#!/bin/bash
 printf '%s\\n' "bun $*" >> "$LOG"
 printf '%s\\n' "resume-file=\${SEASHELL_RESUME_FILE:-none}" >> "$LOG"
+printf '%s\\n' "node-env=\${NODE_ENV:-unset}" >> "$LOG"
 [ -n "$SEASHELL_RESUME_FILE" ] && [ -n "$PLACE" ] && printf '%s' "$PLACE" > "$SEASHELL_RESUME_FILE"
 exit "\${BUN_EXIT:-0}"
 `, { mode: 0o755 });
@@ -76,8 +77,15 @@ test('with no newer Seashell to open, 75 is only a status', () => {
 test('a command, or an app not opened from Homebrew, runs as bun itself and is never reopened', () => {
   const command = launch(['meeting', 'watch', 'status'], { BUN_EXIT: '75' });
   expect(command.code).toBe(75);
-  expect(command.lines).toEqual(['bun run src/cli.tsx meeting watch status', 'resume-file=none']);
+  expect(command.lines).toEqual(['bun run src/cli.tsx meeting watch status', 'resume-file=none', 'node-env=production']);
   const checkout = launch([], { BUN_EXIT: '75', SEASHELL_MANAGED_BY: '' });
   expect(checkout.code).toBe(75);
-  expect(checkout.lines).toEqual(['bun run src/cli.tsx', 'resume-file=none']);
+  expect(checkout.lines).toEqual(['bun run src/cli.tsx', 'resume-file=none', 'node-env=production']);
+});
+
+test("the launcher opens Seashell on React's production build, chosen before bun starts, unless NODE_ENV says otherwise", () => {
+  for (const args of [[], ['status']]) {
+    expect(launch(args).lines).toContain('node-env=production');
+    expect(launch(args, { NODE_ENV: 'development' }).lines).toContain('node-env=development');
+  }
 });

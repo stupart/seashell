@@ -1,7 +1,5 @@
 #!/usr/bin/env bun
-// React's development build, which loads unless NODE_ENV says otherwise, adds an entry to the performance
-// timeline for every component that renders with new props, and nothing clears it: a window left open for a
-// week grew by tens of gigabytes. Seashell runs React's production build. NODE_ENV has to be set before anything
-// loads React, so the CLI itself is imported only after.
-process.env.NODE_ENV ||= 'production';
+// The launcher (the repository's `seashell` script) sets NODE_ENV=production before bun starts, so the app runs
+// React's production build. It cannot be set here: bun has already chosen its JSX transform by now, and production
+// React has no jsxDEV for it (rc39 crashed on open). Run directly, the app keeps whatever NODE_ENV it was given.
 await import('./cli-main.tsx');
