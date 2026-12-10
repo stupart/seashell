@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
-  compareVersions, idleForUpdate, installVersion, leavePlace, newerInstall, QUIET_BEFORE_UPDATE_MS, takeResumedPlace,
-  type WindowActivity,
+  compareVersions, idleForUpdate, installVersion, launcherReopens, leavePlace, logWindowEvent, memoryFootprint, MEMORY_LIMIT_BYTES,
+  newerInstall, QUIET_BEFORE_UPDATE_MS, takeResumedPlace, windowLogPath, type WindowActivity,
 } from '../src/window-update.ts';
 
 let root = '';
@@ -92,4 +92,43 @@ test('the place a window leaves comes back once, in the newer window, and nothin
   expect(takeResumedPlace({ SEASHELL_RESUME: '{"tab":"settings","meetingId":7}' })).toEqual({});
   expect(takeResumedPlace({ SEASHELL_RESUME: 'not json' })).toBeUndefined();
   expect(leavePlace({}, {})).toBe(false);
+  // A window that stepped aside to give back memory says how much, for the next one to say.
+  expect(takeResumedPlace({ SEASHELL_RESUME: JSON.stringify({ meetingId: 'acme-call', from: '1.1.0-rc38', memory: 1_700_000_000 }) }))
+    .toEqual({ meetingId: 'acme-call', from: '1.1.0-rc38', memory: 1_700_000_000 });
+  expect(takeResumedPlace({ SEASHELL_RESUME: '{"memory":"a lot"}' })).toEqual({});
+  expect(takeResumedPlace({ SEASHELL_RESUME: '{"memory":-1}' })).toEqual({});
+});
+
+test('only a window its launcher reopens can step aside, for a newer Seashell or to give back memory', () => {
+  const brew = homebrew(['1.1.0-rc38']);
+  expect(launcherReopens(brew.env)).toBe(true);
+  expect(launcherReopens({ ...brew.env, SEASHELL_MANAGED_BY: undefined })).toBe(false);
+  expect(launcherReopens({ ...brew.env, SEASHELL_RESUME_FILE: undefined })).toBe(false);
+  expect(launcherReopens({ ...brew.env, SEASHELL_PACKAGE_ROOT: undefined })).toBe(false);
+  rmSync(join(root, 'Cellar', 'seashell', '1.1.0-rc38', 'bin', 'seashell'));
+  expect(launcherReopens(brew.env)).toBe(false);
+});
+
+test("a window weighs itself as macOS does: everything it holds, compressed and swapped out too", () => {
+  const before = memoryFootprint();
+  expect(before).toBeGreaterThan(0);
+  // A normal window is nowhere near the limit.
+  expect(before).toBeLessThan(MEMORY_LIMIT_BYTES);
+  // Memory it fills is counted at once.
+  const held = Buffer.alloc(96 * 1024 ** 2, 1);
+  expect(memoryFootprint() - before).toBeGreaterThan(64 * 1024 ** 2);
+  expect(held[held.length - 1]).toBe(1);
+});
+
+test('the window log is beside the recorder\'s, and tests keep their own', () => {
+  expect(windowLogPath({})).toEndWith(join('Library', 'Application Support', 'Sea Shell', 'Logs', 'window.jsonl'));
+  const env: NodeJS.ProcessEnv = { SEASHELL_WINDOW_LOG: join(root, 'Logs', 'window.jsonl') };
+  logWindowEvent({ event: 'reopened-to-free-memory', footprintBytes: 1_700_000_000 }, env);
+  logWindowEvent({ event: 'reopened-to-free-memory', footprintBytes: 1_800_000_000 }, env);
+  const lines = readFileSync(join(root, 'Logs', 'window.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  expect(lines.map((line) => [line.event, line.footprintBytes, line.pid])).toEqual([
+    ['reopened-to-free-memory', 1_700_000_000, process.pid], ['reopened-to-free-memory', 1_800_000_000, process.pid]]);
+  expect(Number.isNaN(Date.parse(lines[0].at))).toBe(false);
+  // Nowhere to write it: the window carries on.
+  expect(() => logWindowEvent({ event: 'x' }, { SEASHELL_WINDOW_LOG: '/dev/null/window.jsonl' })).not.toThrow();
 });
