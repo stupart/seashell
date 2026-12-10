@@ -140,7 +140,12 @@ import { attendeeDisplayName, isEmailAddress } from './attendee-names.ts';
 import {
   idleForUpdate,
   installVersion,
+  launcherReopens,
   leavePlace,
+  logWindowEvent,
+  MEMORY_CHECK_MS,
+  MEMORY_LIMIT_BYTES,
+  memoryFootprint,
   newerInstall,
   RELOAD_EXIT_CODE,
   takeResumedPlace,
@@ -413,6 +418,8 @@ export default function App(props: {
   const [resumed] = useState(takeResumedPlace);
   /** A newer Seashell Homebrew installed, which this window moves onto once idle. */
   const [newer, setNewer] = useState<string>();
+  /** More memory than a window should ever hold, in bytes: it gives it back by reopening in its place once idle. */
+  const [heavy, setHeavy] = useState<number>();
   /** [u] A follow-up: its kind, then anything to add, at the key bar; the draft in a sheet. Its `ask` is what
    * was typed at "Anything to add?", so writing it again starts from it. */
   const [draftPrompt, setDraftPrompt] = useState<{ kind?: DraftKind; input: string } | null>(null);
@@ -461,7 +468,12 @@ export default function App(props: {
   }, [libraryRoot]);
 
   useEffect(() => {
-    const interval = setInterval(() => setStatusNow(Date.now()), 1000);
+    const interval = setInterval(() => {
+      setStatusNow(Date.now());
+      // React's development build, which loads only when NODE_ENV asks for it (src/cli.tsx), times every render into
+      // the performance timeline. Nothing here reads it; kept, it grows for as long as the window is open.
+      performance.clearMeasures();
+    }, 1000);
     return () => clearInterval(interval);
   }, []);
 
@@ -473,15 +485,27 @@ export default function App(props: {
     }
   }, [refreshLibrary]);
 
-  // Reopened after an update: said once, unless something more needs saying.
+  // Reopened after an update, or to give back memory: said once, unless something more needs saying.
   useEffect(() => {
-    if (resumed?.from && RUNNING_VERSION) setNoticeState((current) => current ?? { text: `Updated to ${RUNNING_VERSION}.`, color: 'green' });
+    const said = resumed?.memory ? `Reopened to free memory: the window had grown to ${gigabytes(resumed.memory)}.`
+      : resumed?.from && RUNNING_VERSION ? `Updated to ${RUNNING_VERSION}.` : undefined;
+    if (said) setNoticeState((current) => current ?? { text: said, color: 'green' });
   }, []);
   // Now and then, whether Homebrew has installed a newer Seashell than this window runs.
   useEffect(() => {
     const look = () => setNewer(newerInstall(RUNNING_VERSION));
     look();
     const interval = setInterval(look, UPDATE_CHECK_MS);
+    return () => clearInterval(interval);
+  }, []);
+  // Now and then, how much memory the window holds, where the launcher can reopen it to give that back.
+  useEffect(() => {
+    if (!launcherReopens()) return;
+    const weigh = () => {
+      const held = memoryFootprint();
+      if (held > MEMORY_LIMIT_BYTES) setHeavy(held);
+    };
+    const interval = setInterval(weigh, MEMORY_CHECK_MS);
     return () => clearInterval(interval);
   }, []);
 
@@ -1087,16 +1111,22 @@ export default function App(props: {
   // A search shows the line that matched under each meeting, so the list holds half as many.
   const listCapacity = Math.max(1, Math.floor(layout.visibleLibraryItems / (searchQuery.trim() ? 2 : 1)));
   const sidebarStart = Math.max(0, selectionIndex - listCapacity + 1);
-  // Meetings kept with their video show ▶ in the list; each is looked up once per change.
+  // Meetings kept with their video show ▶ in the list; each is looked up once per change. Only the meetings as
+  // they are now are remembered, so a window open for weeks does not keep every version of every meeting.
   const videoLookups = useRef(new Map<string, boolean>());
-  const videoEntries = useMemo(() => new Set(libraryEntries.filter((entry) => {
-    if (entry.captureState === 'recording' || entry.captureState === 'processing') return false;
-    const key = `${entry.directory}:${entry.updatedAt}`;
-    if (!videoLookups.current.has(key)) {
-      try { videoLookups.current.set(key, Boolean(videoMapIn(entry.directory))); } catch { videoLookups.current.set(key, false); }
-    }
-    return videoLookups.current.get(key);
-  }).map((entry) => entry.id)), [libraryEntries]);
+  const videoEntries = useMemo(() => {
+    const lookups = new Map<string, boolean>();
+    const kept = libraryEntries.filter((entry) => {
+      if (entry.captureState === 'recording' || entry.captureState === 'processing') return false;
+      const key = `${entry.directory}:${entry.updatedAt}`;
+      let video = videoLookups.current.get(key);
+      if (video === undefined) try { video = Boolean(videoMapIn(entry.directory)); } catch { video = false; }
+      lookups.set(key, video);
+      return video;
+    });
+    videoLookups.current = lookups;
+    return new Set(kept.map((entry) => entry.id));
+  }, [libraryEntries]);
   const showingLiveTranscript = meetingView === 'transcript' && (view === 'live' || currentEntry?.captureState === 'recording');
   const latestTranscriptScroll = lastTranscriptScroll(readerRows, visibleRows);
   // The first row of every line that says what was searched for, so a match opens with its whole line at the top.
@@ -2857,10 +2887,10 @@ export default function App(props: {
     }
   }, { isActive: !aiSetupOpen && !speakerSetupOpen && !settingsOpen && !guideOpen });
 
-  // A newer Seashell is installed: once this window is idle (src/window-update.ts says what that is), it leaves its
-  // place for the launcher and steps aside, and the newer one opens there.
+  // A newer Seashell is installed, or the window holds far too much memory: once it is idle (src/window-update.ts says
+  // what that is), it leaves its place for the launcher and steps aside, and Seashell opens there again, newer or afresh.
   useEffect(() => {
-    if (!newer || exitInProgress.current) return;
+    if ((!newer && heavy === undefined) || exitInProgress.current) return;
     const idle = idleForUpdate({
       recording: (!paused && !listenerDisabled) || captureSessionStore.current !== null,
       typing: Boolean(chatInputState || noteInput || draftPrompt || renameState || searchMode),
@@ -2879,12 +2909,16 @@ export default function App(props: {
       ...(view === 'record' && selectedRecord ? { meetingId: selectedRecord.id, tab: meetingView } : {}),
       ...(historyOpen ? { history: true } : {}),
       ...(RUNNING_VERSION ? { from: RUNNING_VERSION } : {}),
+      ...(!newer && heavy ? { memory: heavy } : {}),
     };
+    // Something grew that should not have: noted, so that it is seen if it happens again.
+    if (place.memory) logWindowEvent({ event: 'reopened-to-free-memory', footprintBytes: place.memory, limitBytes: MEMORY_LIMIT_BYTES,
+      ...(RUNNING_VERSION ? { version: RUNNING_VERSION } : {}), openSeconds: Math.round(process.uptime()) });
     // Without its place the newer window still opens, as a new window would.
     leavePlace(place);
     process.exitCode = RELOAD_EXIT_CODE;
     exit();
-  }, [newer, statusNow]);
+  }, [newer, heavy, statusNow]);
 
   // A quiet footer nudge when something needed for recording meetings is broken.
   // What the guided setup just heard outweighs a silent or unconfirmed meeting from before.
@@ -3504,6 +3538,11 @@ function briefState(meeting: ComingUpMeeting, short = false): string {
   if (meeting.brief) return 'brief ready';
   if (!meeting.history) return 'no past meetings';
   return short ? '' : `${meeting.history} past ${meeting.history === 1 ? 'meeting' : 'meetings'} to brief from`;
+}
+
+/** Bytes as the notice says them: "1.6 GB". */
+function gigabytes(bytes: number): string {
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
 /** The microphone is not allowed yet, and Seashell can ask macOS (or open its pane). */

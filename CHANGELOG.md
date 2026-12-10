@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — a window that stays light
+
+- **The window no longer grows for as long as it is open.** It ran React's
+  development build, which records every change on screen in a timeline that
+  nothing reads or clears: a window left open beside the recorder for a week
+  grew to 58 GB, filled the disk's swap and brought up macOS's force-quit
+  warning. Seashell now runs React's production build, and the window clears
+  that timeline every second whichever build it runs.
+- **Text it drew is forgotten in time.** The window kept every line of text it
+  had ever measured, so a recording's clock added more every second. It now
+  keeps the latest 4,096, as Ink 8 does (`patches/ink@6.5.1.patch`).
+- **A safety net.** A window that holds more than 1.5 GB reopens itself where
+  it was once it is idle, by the same rule as for an update: nothing typed or
+  open, nothing recording on screen, no key for two minutes. It says
+  "Reopened to free memory" and notes it in
+  `~/Library/Application Support/Sea Shell/Logs/window.jsonl`. Only a window
+  opened from Homebrew, whose launcher opens it again, does this.
+
 ## Unreleased — your side at a proper level
 
 - **Your side at a proper level.** During a call, the call app switches a

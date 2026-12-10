@@ -28,3 +28,6 @@ process.env.SEASHELL_LOAD_PER_CORE ||= '0';
 
 // The recorder publishes its phase in ~/Library/Caches/seashell for other tools, which act on it. No test may write there.
 process.env.SEASHELL_RECORDING_STATE_PATH ||= join(scratch, 'recording-state.json');
+
+// A window that reopens to give back memory notes it in a log beside the recorder's. A test's never goes there.
+process.env.SEASHELL_WINDOW_LOG ||= join(scratch, 'window.jsonl');

@@ -1,5 +1,7 @@
-import { accessSync, constants, readFileSync, realpathSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { dlopen } from 'bun:ffi';
+import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { dirname, join } from 'path';
 
 /**
  * An open window that moves itself onto a newer Seashell.
@@ -17,6 +19,10 @@ import { join } from 'path';
  * no recording or job (notes, an answer, an import) in this window, no recording on screen,
  * and no key pressed for two minutes. A recording the background recorder makes elsewhere is
  * another process, which the reload never touches.
+ *
+ * The same way out gives memory back. A window open for weeks must never take the Mac down:
+ * one that holds more than MEMORY_LIMIT_BYTES, once idle, leaves its place, notes why in the
+ * window log, and exits with RELOAD_EXIT_CODE, and the launcher opens Seashell again there.
  */
 
 /** "Temporary failure" in sysexits: the window stepped aside for a newer Seashell, which opens in its place. */
@@ -25,6 +31,10 @@ export const RELOAD_EXIT_CODE = 75;
 export const QUIET_BEFORE_UPDATE_MS = 2 * 60_000;
 /** How often a window looks for a newer install: two small files, read now and then. */
 export const UPDATE_CHECK_MS = 45_000;
+/** A window holds about 100 MB. Past this, something in it grows that should not, and it reopens once idle. */
+export const MEMORY_LIMIT_BYTES = 1.5 * 1024 ** 3;
+/** How often a window weighs itself: one system call. */
+export const MEMORY_CHECK_MS = 60_000;
 
 /**
  * The version installed at this root. Homebrew's Cellar folder is named for its formula's version
@@ -82,18 +92,61 @@ export function compareVersions(left: string, right: string): number {
 }
 
 /**
+ * Whether the launcher opened this window from Homebrew and opens Seashell again in its place when it
+ * exits with RELOAD_EXIT_CODE: its place file is there, and so is the launcher it runs then.
+ */
+export function launcherReopens(env: NodeJS.ProcessEnv = process.env): boolean {
+  const root = env.SEASHELL_PACKAGE_ROOT;
+  if (env.SEASHELL_MANAGED_BY !== 'homebrew' || !root || !env.SEASHELL_RESUME_FILE) return false;
+  // Without it the window would close with nothing in its place.
+  try { accessSync(join(root, '..', 'bin', 'seashell'), constants.X_OK); return true; } catch { return false; }
+}
+
+/**
  * The newer version Homebrew installed, when this window should move onto it: an app the launcher
  * opened from Homebrew, whose installed Seashell is newer than the one running, with its own
  * launcher there to open. Otherwise nothing, and the window carries on as it is.
  */
 export function newerInstall(running: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const root = env.SEASHELL_PACKAGE_ROOT;
-  if (env.SEASHELL_MANAGED_BY !== 'homebrew' || !root || !env.SEASHELL_RESUME_FILE || !running) return undefined;
-  const installed = installVersion(root);
-  if (!installed || compareVersions(installed, running) <= 0) return undefined;
-  // Without the new launcher the window would close with nothing in its place.
-  try { accessSync(join(root, '..', 'bin', 'seashell'), constants.X_OK); } catch { return undefined; }
-  return installed;
+  if (!running || !launcherReopens(env)) return undefined;
+  const installed = installVersion(env.SEASHELL_PACKAGE_ROOT!);
+  return installed && compareVersions(installed, running) > 0 ? installed : undefined;
+}
+
+function loadUsage() {
+  return dlopen('/usr/lib/libSystem.B.dylib', {
+    proc_pid_rusage: { args: ['i32', 'i32', 'ptr'], returns: 'i32' },
+  });
+}
+let usage: ReturnType<typeof loadUsage> | undefined;
+
+/**
+ * The memory this window holds, as macOS counts it for Activity Monitor and its force-quit warning: the
+ * physical footprint, which includes what macOS compressed or swapped out. Resident size leaves those out,
+ * and memory nothing touches, as a leak's is, is the first to be swapped out, filling the disk instead.
+ */
+export function memoryFootprint(): number {
+  if (process.platform === 'darwin') {
+    try {
+      const info = new BigUint64Array(20); // struct rusage_info_v2
+      if ((usage ??= loadUsage()).symbols.proc_pid_rusage(process.pid, 2, info) === 0) return Number(info[9]); // ri_phys_footprint
+    } catch { /* Then what is resident, as everywhere else. */ }
+  }
+  return process.memoryUsage().rss;
+}
+
+/** Where the window notes what it did by itself, beside the recorder's log. SEASHELL_WINDOW_LOG moves it; tests always do. */
+export function windowLogPath(env: NodeJS.ProcessEnv = process.env): string {
+  return env.SEASHELL_WINDOW_LOG?.trim() || join(homedir(), 'Library', 'Application Support', 'Sea Shell', 'Logs', 'window.jsonl');
+}
+
+/** One line in the window log. Nothing the window does waits on it, or fails with it. */
+export function logWindowEvent(event: { event: string } & Record<string, unknown>, env: NodeJS.ProcessEnv = process.env): void {
+  try {
+    const path = windowLogPath(env);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...event })}\n`, { mode: 0o600 });
+  } catch { /* The window still reopens. */ }
 }
 
 /** What the window is doing, for whether it can step aside now. */
@@ -127,6 +180,8 @@ export interface WindowPlace {
   history?: boolean;
   /** The version the window stepped aside from. */
   from?: string;
+  /** It stepped aside to give back memory, this many bytes of it, not for a newer Seashell. */
+  memory?: number;
 }
 
 /** Leave the window's place for the launcher to hand to the newer Seashell. Says whether it could. */
@@ -149,7 +204,8 @@ export function takeResumedPlace(env: NodeJS.ProcessEnv = process.env): WindowPl
     const text = (field: unknown) => typeof field === 'string' && field.trim() ? field.trim() : undefined;
     const meetingId = text(value.meetingId), from = text(value.from);
     const tab = value.tab === 'notes' || value.tab === 'transcript' || value.tab === 'chat' ? value.tab : undefined;
+    const memory = typeof value.memory === 'number' && Number.isFinite(value.memory) && value.memory > 0 ? value.memory : undefined;
     return { ...(meetingId ? { meetingId } : {}), ...(tab ? { tab } : {}), ...(value.history === true ? { history: true } : {}),
-      ...(from ? { from } : {}) };
+      ...(from ? { from } : {}), ...(memory ? { memory } : {}) };
   } catch { return undefined; }
 }
