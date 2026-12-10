@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 
 /** The fixture under bun, as the launcher opens it: NODE_ENV=production from before bun starts. */
 async function draw(args: string[]) {
-  const env = { ...process.env, NODE_ENV: 'production' };
+  const env: Record<string, string | undefined> = { ...process.env, NODE_ENV: 'production' };
   delete env.CI;
   delete env.CONTINUOUS_INTEGRATION;
   const child = Bun.spawn([process.execPath, ...args, fileURLToPath(new URL('./fixtures/tui-production-build.tsx', import.meta.url))],
