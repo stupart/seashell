@@ -461,7 +461,12 @@ export default function App(props: {
   }, [libraryRoot]);
 
   useEffect(() => {
-    const interval = setInterval(() => setStatusNow(Date.now()), 1000);
+    const interval = setInterval(() => {
+      setStatusNow(Date.now());
+      // React's development build, which loads only when NODE_ENV asks for it (src/cli.tsx), times every render into
+      // the performance timeline. Nothing here reads it; kept, it grows for as long as the window is open.
+      performance.clearMeasures();
+    }, 1000);
     return () => clearInterval(interval);
   }, []);
 

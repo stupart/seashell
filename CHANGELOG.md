@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — a window that stays light
+
+- **The window no longer grows for as long as it is open.** It ran React's
+  development build, which records every change on screen in a timeline that
+  nothing reads or clears: a window left open beside the recorder for a week
+  grew to 58 GB, filled the disk's swap and brought up macOS's force-quit
+  warning. Seashell now runs React's production build, and the window clears
+  that timeline every second whichever build it runs.
+
 ## Unreleased — your side at a proper level
 
 - **Your side at a proper level.** During a call, the call app switches a
