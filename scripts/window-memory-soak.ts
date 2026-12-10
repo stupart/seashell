@@ -3,7 +3,7 @@
  * The window's memory over hours, in minutes: the real App rendered by Ink into a fake terminal, as it runs
  * for days beside the background recorder, over a made-up library of about 60 meetings.
  *
- *   nice -n 15 bun scripts/window-memory-soak.ts [--scenario cycle] [--minutes 10] [--sample 10] [--snapshot] [--screen]
+ *   nice -n 15 bun scripts/window-memory-soak.ts [--scenario cycle] [--minutes 10] [--speed 1] [--sample 10] [--snapshot] [--screen]
  *
  * React loads as src/cli.tsx loads it: its production build, unless NODE_ENV says otherwise. NODE_ENV=development
  * shows the window as rc38 and earlier ran it.
@@ -15,6 +15,10 @@
  *   elsewhere  another meeting open while the recorder records a call: "Another call is recording ● mm:ss"
  *   following  the recorder's call open, its live transcript growing
  *   cycle      all of these in turn, with a call noticed, recorded and saved, again and again
+ *
+ * --minutes is how long the soak runs; --speed how many times faster than that the window lives: every interval it sets
+ * fires that much sooner and its clock moves that much further, so each tick is still a second of its life, and rates
+ * are per hour of its life.
  *
  * Every few seconds it collects garbage and samples heapStats(), the physical footprint (what Activity Monitor
  * shows) and the performance timeline; at the end it fits the growth per hour, extrapolates it over the 185 hours
@@ -40,6 +44,7 @@ const { values: args } = parseArgs({
     columns: { type: 'string', default: '120' },
     rows: { type: 'string', default: '40' },
     cycle: { type: 'string', default: '240' },
+    speed: { type: 'string', default: '1' },
     snapshot: { type: 'boolean', default: false },
     screen: { type: 'boolean', default: false },
     out: { type: 'string' },
@@ -52,7 +57,7 @@ const scenario = args.scenario as Scenario;
 if (!SCENARIOS.includes(scenario)) throw new Error(`--scenario is one of ${SCENARIOS.join(', ')}`);
 const minutes = Number(args.minutes), sampleSeconds = Number(args.sample), warmupSeconds = Number(args.warmup);
 const meetingCount = Number(args.meetings), columns = Number(args.columns), rows = Number(args.rows);
-const cycleSeconds = Number(args.cycle);
+const cycleSeconds = Number(args.cycle), speed = Number(args.speed);
 
 // As src/cli.tsx does, before anything loads React.
 process.env.NODE_ENV ||= 'production';
@@ -158,6 +163,16 @@ for (let index = 0; index < meetingCount; index += 1) {
   }
 }
 
+// The window's life, and the recorder's, sped up: intervals fire sooner and the clock moves further, by the same factor.
+const realNow = Date.now.bind(Date);
+if (speed !== 1) {
+  const realSetInterval = globalThis.setInterval;
+  const origin = realNow();
+  Date.now = () => origin + (realNow() - origin) * speed;
+  globalThis.setInterval = ((handler: (...args: unknown[]) => void, ms = 0, ...rest: unknown[]) =>
+    realSetInterval(handler, Math.max(1, ms / speed), ...rest)) as typeof setInterval;
+}
+
 // The recorder, as the window sees it: its status every few seconds, a call it records, and what is coming up.
 let phase: 'watching' | 'awaiting-consent' | 'recording' = 'watching';
 let call: { record: TranscriptRecord; directory: string; health: InstanceType<typeof CaptureHealthTracker>; lines: number } | undefined;
@@ -213,6 +228,9 @@ const finishCall = () => {
 
 const { default: App } = await import('../src/app.tsx');
 const { render } = await import('ink');
+// Ink's text caches, which patches/ink@6.5.1.patch bounds and exports; an unpatched Ink keeps them to itself.
+const inkCaches = [await import('../node_modules/ink/build/measure-text.js'), await import('../node_modules/ink/build/wrap-text.js')]
+  .map((module) => Object.values(module).find((value): value is Map<string, unknown> => value instanceof Map));
 const React = await import('react');
 const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
 let written = 0, frame = '';
@@ -238,8 +256,8 @@ const type = async (...keys: string[]) => { for (const key of keys) { input.writ
 const DOWN = '\x1b[B';
 /** Waits for the window to show something; a scenario that cannot get there says so and carries on. */
 const until = async (what: string, check: (shown: string) => boolean) => {
-  const deadline = Date.now() + 15_000;
-  while (!check(screen()) && Date.now() < deadline) await Bun.sleep(100);
+  const deadline = realNow() + 15_000;
+  while (!check(screen()) && realNow() < deadline) await Bun.sleep(100);
   if (!check(screen())) process.stderr.write(`The window did not show ${what}:\n${screen()}\n`);
 };
 
@@ -249,9 +267,15 @@ async function arrange(view: Exclude<Scenario, 'cycle'>) {
   await type('\x1b', '\x1b');
   const listOpen = (shown = screen()) => /Meetings\s+│/u.test(shown);
   const title = () => screen().split('\n')[0] ?? '';
-  if (call) await until('the call opening', (shown) => shown.includes('● Recording'));
+  // A call that starts opens by itself unless another meeting was chosen; either way the window says it.
+  if (call) await until('the call', (shown) => shown.includes('● Recording') || shown.includes('Another call is recording'));
   if (view === 'following') {
-    if (!title().includes('Recording')) await type('l');
+    // l goes to the call; a window busy with a long meeting can take a moment to hear it, so it is said again.
+    for (let attempt = 0; attempt < 3 && !title().includes('● Recording'); attempt += 1) {
+      await type('l');
+      const asked = realNow();
+      while (!title().includes('● Recording') && realNow() - asked < 5_000) await Bun.sleep(100);
+    }
     if (listOpen()) await type('h');
     await type('2');
     await until('the call', (shown) => shown.includes('● Recording') && !listOpen(shown));
@@ -268,7 +292,10 @@ async function arrange(view: Exclude<Scenario, 'cycle'>) {
 }
 
 const totalMs = minutes * 60_000;
-type Sample = { t: number; heapSize: number; objectCount: number; rss: number; footprint: number; measures: number; extra: number };
+/** t: seconds of the window's life. */
+type Sample = { t: number; heapSize: number; objectCount: number; rss: number; footprint: number; measures: number; extra: number;
+  /** Texts in Ink's two caches, where it can be seen. */
+  inkTexts?: number };
 const samples: Sample[] = [];
 let firstCounts: Record<string, number> | undefined;
 const snapshot = (name: string) => {
@@ -288,8 +315,9 @@ const sample = (elapsedMs: number) => {
   const memory = process.memoryUsage();
   // React's development build leaves a performance.measure() entry per changed render, outside the JS heap.
   const measures = performance.getEntriesByType('measure').length;
-  const point: Sample = { t: elapsedMs / 1000, heapSize: stats.heapSize, objectCount: stats.objectCount, rss: memory.rss,
-    footprint: footprint(), measures, extra: stats.extraMemorySize };
+  const point: Sample = { t: (Date.now() - born) / 1000, heapSize: stats.heapSize, objectCount: stats.objectCount, rss: memory.rss,
+    footprint: footprint(), measures, extra: stats.extraMemorySize,
+    ...(inkCaches.every(Boolean) ? { inkTexts: inkCaches.reduce((total, cache) => total + cache!.size, 0) } : {}) };
   if (elapsedMs >= warmupSeconds * 1000) {
     samples.push(point);
     if (!firstCounts) {
@@ -299,7 +327,7 @@ const sample = (elapsedMs: number) => {
   }
   appendFileSync(out, `${JSON.stringify({ ...point, phase, scenario, written })}\n`);
   if (args.screen) process.stderr.write(`${screen()}\n`);
-  process.stderr.write(`${(elapsedMs / 1000).toFixed(0).padStart(5)}s  heap ${(stats.heapSize / 1e6).toFixed(1).padStart(7)} MB  objects ${String(stats.objectCount).padStart(8)}  rss ${(memory.rss / 1e6).toFixed(0).padStart(5)} MB  footprint ${(point.footprint / 1e6).toFixed(0).padStart(5)} MB  measures ${String(measures).padStart(8)}  ${phase}\n`);
+  process.stderr.write(`${(elapsedMs / 1000).toFixed(0).padStart(5)}s (${(point.t / 3600).toFixed(2)} h lived)  heap ${(stats.heapSize / 1e6).toFixed(1).padStart(7)} MB  objects ${String(stats.objectCount).padStart(8)}  rss ${(memory.rss / 1e6).toFixed(0).padStart(5)} MB  footprint ${(point.footprint / 1e6).toFixed(0).padStart(5)} MB  measures ${String(measures).padStart(8)}${point.inkTexts === undefined ? '' : `  ink texts ${point.inkTexts}`}  ${phase}\n`);
   return stats;
 };
 
@@ -312,38 +340,39 @@ const perHour = (key: 'heapSize' | 'objectCount' | 'rss' | 'footprint' | 'measur
   return slope * 3600;
 };
 
-const begin = Date.now();
-let lastSample = -Infinity, stage = '';
+const begin = realNow(), born = Date.now();
+let lastSample = -Infinity;
+/** One cycle, each stage its share of --cycle seconds of the window's life: idle on the list, a call noticed, recorded
+ * while another meeting is open, then followed, saved, and read. Every stage happens, however long arranging it takes. */
+const STAGES = [['list', 0.15], ['noticed', 0.05], ['elsewhere', 0.25], ['following', 0.15], ['notes', 0.2], ['meeting', 0.2]] as const;
+let stage = -1, stageEnds = 0;
 // The recorder runs on its own clock, whatever the window is doing: its status every 5 s, a few words of the call every 3 s.
 const recorder = [setInterval(heartbeat, 5_000), setInterval(() => { if (call) continueCall(); }, 3_000), setInterval(comingUp, 5 * 60_000)];
 try {
   await Bun.sleep(1500);
   if (scenario !== 'cycle') await arrange(scenario);
-  while (Date.now() - begin < totalMs) {
-    const elapsed = Date.now() - begin;
-    if (scenario === 'cycle') {
-      // One cycle: idle on the list, a call noticed, recorded while another meeting is open, then followed, saved, and read.
-      const at = (elapsed / 1000) % cycleSeconds / cycleSeconds;
-      const next = at < 0.15 ? 'list' : at < 0.2 ? 'noticed' : at < 0.45 ? 'elsewhere' : at < 0.6 ? 'following' : at < 0.8 ? 'notes' : 'meeting';
-      if (next !== stage) {
-        if (next === 'noticed') phase = 'awaiting-consent';
-        if (next === 'elsewhere') startCall();
-        if (next === 'notes') finishCall();
-        heartbeat();
-        stage = next;
-        if (next !== 'noticed') await arrange(next);
-      }
+  while (realNow() - begin < totalMs) {
+    const elapsed = realNow() - begin;
+    if (scenario === 'cycle' && Date.now() >= stageEnds) {
+      stage = (stage + 1) % STAGES.length;
+      const [next, share] = STAGES[stage]!;
+      if (next === 'noticed') phase = 'awaiting-consent';
+      if (next === 'elsewhere') startCall();
+      if (next === 'notes') finishCall();
+      heartbeat();
+      if (next !== 'noticed') await arrange(next);
+      stageEnds = Date.now() + share * cycleSeconds * 1000;
     }
     if (elapsed - lastSample >= sampleSeconds * 1000) { sample(elapsed); lastSample = elapsed; }
     await Bun.sleep(250);
   }
-  const last = sample(Date.now() - begin);
+  const last = sample(realNow() - begin);
   if (args.snapshot) process.stderr.write(`snapshot ${snapshot('end')}\n`);
   // Tyler's window ran 7 days 17 hours.
   const hours = 185;
   const mb = (bytes: number) => +(bytes / 1e6).toFixed(2);
   const report = {
-    scenario, minutes, meetings: meetingCount, columns, rows, samples: samples.length, react: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+    scenario, minutes, speed, windowHours: +((Date.now() - born) / 3_600_000).toFixed(2), meetings: meetingCount, columns, rows, samples: samples.length, react: process.env.NODE_ENV === 'production' ? 'production' : 'development',
     footprintMBPerHour: mb(perHour('footprint')),
     rssMBPerHour: mb(perHour('rss')),
     heapMBPerHour: mb(perHour('heapSize')),
