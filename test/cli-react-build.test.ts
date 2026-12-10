@@ -11,10 +11,10 @@ const run = (nodeEnv: string | undefined) => {
   return JSON.parse(result.stdout.toString().trim().split('\n').at(-1)!) as { builds: string[]; nodeEnv: string | null };
 };
 
-test("the app runs React's production build, which keeps no timeline of its renders, unless NODE_ENV asks for another", () => {
-  // React's development build adds a performance entry for every changed render, and nothing clears them: a window
-  // open for a week grew by tens of gigabytes.
-  expect(run(undefined)).toEqual({ builds: ['production'], nodeEnv: 'production' });
-  expect(run('')).toEqual({ builds: ['production'], nodeEnv: 'production' });
+test("run directly, the app keeps the NODE_ENV it was given: only the launcher, before bun starts, may choose", () => {
+  // Setting NODE_ENV inside the app is too late for bun's JSX transform: production React then lacks the jsxDEV the
+  // app's JSX calls, and rc39 crashed on open. The launcher sets it (test/launcher.test.ts).
+  expect(run(undefined)).toEqual({ builds: ['development'], nodeEnv: null });
+  expect(run('production')).toEqual({ builds: ['production'], nodeEnv: 'production' });
   expect(run('development')).toEqual({ builds: ['development'], nodeEnv: 'development' });
 }, 30_000);
