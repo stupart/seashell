@@ -1092,16 +1092,22 @@ export default function App(props: {
   // A search shows the line that matched under each meeting, so the list holds half as many.
   const listCapacity = Math.max(1, Math.floor(layout.visibleLibraryItems / (searchQuery.trim() ? 2 : 1)));
   const sidebarStart = Math.max(0, selectionIndex - listCapacity + 1);
-  // Meetings kept with their video show ▶ in the list; each is looked up once per change.
+  // Meetings kept with their video show ▶ in the list; each is looked up once per change. Only the meetings as
+  // they are now are remembered, so a window open for weeks does not keep every version of every meeting.
   const videoLookups = useRef(new Map<string, boolean>());
-  const videoEntries = useMemo(() => new Set(libraryEntries.filter((entry) => {
-    if (entry.captureState === 'recording' || entry.captureState === 'processing') return false;
-    const key = `${entry.directory}:${entry.updatedAt}`;
-    if (!videoLookups.current.has(key)) {
-      try { videoLookups.current.set(key, Boolean(videoMapIn(entry.directory))); } catch { videoLookups.current.set(key, false); }
-    }
-    return videoLookups.current.get(key);
-  }).map((entry) => entry.id)), [libraryEntries]);
+  const videoEntries = useMemo(() => {
+    const lookups = new Map<string, boolean>();
+    const kept = libraryEntries.filter((entry) => {
+      if (entry.captureState === 'recording' || entry.captureState === 'processing') return false;
+      const key = `${entry.directory}:${entry.updatedAt}`;
+      let video = videoLookups.current.get(key);
+      if (video === undefined) try { video = Boolean(videoMapIn(entry.directory)); } catch { video = false; }
+      lookups.set(key, video);
+      return video;
+    });
+    videoLookups.current = lookups;
+    return new Set(kept.map((entry) => entry.id));
+  }, [libraryEntries]);
   const showingLiveTranscript = meetingView === 'transcript' && (view === 'live' || currentEntry?.captureState === 'recording');
   const latestTranscriptScroll = lastTranscriptScroll(readerRows, visibleRows);
   // The first row of every line that says what was searched for, so a match opens with its whole line at the top.
