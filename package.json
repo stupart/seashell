@@ -34,5 +34,8 @@
     "ink": "^6.5.1",
     "react": "^19.2.1",
     "wrap-ansi": "9.0.2"
+  },
+  "patchedDependencies": {
+    "ink@6.5.1": "patches/ink@6.5.1.patch"
   }
 }

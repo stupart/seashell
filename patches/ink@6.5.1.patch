@@ -1,0 +1,86 @@
+diff --git a/build/measure-text.d.ts b/build/measure-text.d.ts
+index c0e0143325feaeebee20291859d3b5e441376340..3f7b2a7d2f2a78263a4cc2a68f2845ab9922d3b6 100644
+--- a/build/measure-text.d.ts
++++ b/build/measure-text.d.ts
+@@ -2,5 +2,7 @@ type Output = {
+     width: number;
+     height: number;
+ };
++export declare const MAX_CACHED_TEXTS = 4096;
++export declare const measureTextCache: Map<string, Output>;
+ declare const measureText: (text: string) => Output;
+ export default measureText;
+diff --git a/build/measure-text.js b/build/measure-text.js
+index 6934dc529bf94feed37afdf95633e4f36c6aad32..e801d0b5c5a508faef38d0f29e9368e19227a29c 100644
+--- a/build/measure-text.js
++++ b/build/measure-text.js
+@@ -1,5 +1,7 @@
+ import widestLine from 'widest-line';
+-const cache = new Map();
++// Bounded, as Ink 8 bounds it: unbounded, an app that stays open keeps every string it ever drew.
++export const MAX_CACHED_TEXTS = 4096;
++export const measureTextCache = new Map();
+ const measureText = (text) => {
+     if (text.length === 0) {
+         return {
+@@ -7,14 +9,18 @@ const measureText = (text) => {
+             height: 0,
+         };
+     }
+-    const cachedDimensions = cache.get(text);
++    const cachedDimensions = measureTextCache.get(text);
+     if (cachedDimensions) {
+         return cachedDimensions;
+     }
+     const width = widestLine(text);
+     const height = text.split('\n').length;
+     const dimensions = { width, height };
+-    cache.set(text, dimensions);
++    if (measureTextCache.size >= MAX_CACHED_TEXTS) {
++        // The oldest goes first.
++        measureTextCache.delete(measureTextCache.keys().next().value);
++    }
++    measureTextCache.set(text, dimensions);
+     return dimensions;
+ };
+ export default measureText;
+diff --git a/build/wrap-text.d.ts b/build/wrap-text.d.ts
+index 935cfb8d45742f785dad2dcefa5fe5a63072cfc3..a94009f88b153d3f4b01d567a3b5652a5eca950c 100644
+--- a/build/wrap-text.d.ts
++++ b/build/wrap-text.d.ts
+@@ -1,3 +1,4 @@
+ import { type Styles } from './styles.js';
++export declare const wrapTextCache: Map<string, string>;
+ declare const wrapText: (text: string, maxWidth: number, wrapType: Styles["textWrap"]) => string;
+ export default wrapText;
+diff --git a/build/wrap-text.js b/build/wrap-text.js
+index 7cee4b8a500df85b2df3294904834c0091289e8c..e67cead13efb8c72ed5f33be18aafe384999911e 100644
+--- a/build/wrap-text.js
++++ b/build/wrap-text.js
+@@ -1,9 +1,11 @@
+ import wrapAnsi from 'wrap-ansi';
+ import cliTruncate from 'cli-truncate';
+-const cache = {};
++import { MAX_CACHED_TEXTS } from './measure-text.js';
++// Bounded, as Ink 8 bounds it: unbounded, an app that stays open keeps every string it ever drew.
++export const wrapTextCache = new Map();
+ const wrapText = (text, maxWidth, wrapType) => {
+     const cacheKey = text + String(maxWidth) + String(wrapType);
+-    const cachedText = cache[cacheKey];
++    const cachedText = wrapTextCache.get(cacheKey);
+     if (cachedText) {
+         return cachedText;
+     }
+@@ -24,7 +26,11 @@ const wrapText = (text, maxWidth, wrapType) => {
+         }
+         wrappedText = cliTruncate(text, maxWidth, { position });
+     }
+-    cache[cacheKey] = wrappedText;
++    if (wrapTextCache.size >= MAX_CACHED_TEXTS) {
++        // The oldest goes first.
++        wrapTextCache.delete(wrapTextCache.keys().next().value);
++    }
++    wrapTextCache.set(cacheKey, wrappedText);
+     return wrappedText;
+ };
+ export default wrapText;

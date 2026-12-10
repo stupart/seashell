@@ -8,6 +8,9 @@
   grew to 58 GB, filled the disk's swap and brought up macOS's force-quit
   warning. Seashell now runs React's production build, and the window clears
   that timeline every second whichever build it runs.
+- **Text it drew is forgotten in time.** The window kept every line of text it
+  had ever measured, so a recording's clock added more every second. It now
+  keeps the latest 4,096, as Ink 8 does (`patches/ink@6.5.1.patch`).
 
 ## Unreleased — your side at a proper level
 
