@@ -1,3 +1,4 @@
+import { randomFillSync } from 'crypto';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -115,9 +116,10 @@ test("a window weighs itself as macOS does: everything it holds, compressed and 
   // A normal window is nowhere near the limit.
   expect(before).toBeLessThan(MEMORY_LIMIT_BYTES);
   // Memory it fills is counted at once.
-  const held = Buffer.alloc(96 * 1024 ** 2, 1);
+  // Random bytes: macOS compresses a page of one repeated byte almost to nothing under memory pressure.
+  const held = randomFillSync(Buffer.alloc(96 * 1024 ** 2));
   expect(memoryFootprint() - before).toBeGreaterThan(64 * 1024 ** 2);
-  expect(held[held.length - 1]).toBe(1);
+  expect(held.length).toBe(96 * 1024 ** 2);
 });
 
 test('the window log is beside the recorder\'s, and tests keep their own', () => {

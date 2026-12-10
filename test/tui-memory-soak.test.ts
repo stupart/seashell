@@ -6,7 +6,7 @@ interface Weighed { ticks: number; objects: number; heapBytes: number; measures:
 test('a window left open beside a recording keeps what it holds however long its clock ticks', async () => {
   // About twelve minutes of the window's life, sped up: a call recorded elsewhere, its clock in the title, a long meeting open.
   const child = Bun.spawn([process.execPath, fileURLToPath(new URL('./fixtures/tui-memory-soak.tsx', import.meta.url))], { stdout: 'pipe', stderr: 'pipe' });
-  const timeout = setTimeout(() => child.kill('SIGKILL'), 55_000);
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 110_000);
   try {
     const [out, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     if (code !== 0) throw new Error(`Memory soak fixture: ${error}`);
@@ -20,4 +20,4 @@ test('a window left open beside a recording keeps what it holds however long its
     expect(end.heapBytes - middle.heapBytes).toBeLessThan(2 * 1024 ** 2);
     expect(end.heapBytes - warm.heapBytes).toBeLessThan(4 * 1024 ** 2);
   } finally { clearTimeout(timeout); child.kill(); }
-}, 60_000);
+}, 120_000);

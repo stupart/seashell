@@ -101,7 +101,8 @@ const output = Object.assign(new Writable({ write(chunk, _encoding, callback) {
 const app = render(<App />, { stdin: input as any, stdout: output as any, stderr: output as any, patchConsole: false, exitOnCtrlC: false });
 const screen = () => stripVTControlCharacters(frame.slice(frame.lastIndexOf('🐚')));
 const until = async (check: () => boolean, what: string) => {
-  const deadline = realNow() + 15_000;
+  // Generous: the full suite runs beside it on a loaded Mac, and a long meeting takes a while to open there.
+  const deadline = realNow() + 30_000;
   while (!check() && realNow() < deadline) await Bun.sleep(50);
   if (!check()) throw new Error(`The window never showed ${what}:\n${screen()}`);
 };
