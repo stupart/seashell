@@ -5,7 +5,12 @@ interface Weighed { ticks: number; objects: number; heapBytes: number; measures:
 
 test('a window left open beside a recording keeps what it holds however long its clock ticks', async () => {
   // About twelve minutes of the window's life, sped up: a call recorded elsewhere, its clock in the title, a long meeting open.
-  const child = Bun.spawn([process.execPath, fileURLToPath(new URL('./fixtures/tui-memory-soak.tsx', import.meta.url))], { stdout: 'pipe', stderr: 'pipe' });
+  // Under CI (local CI sets CI=1), Ink writes nothing until the app exits. The window draws as it does in a terminal,
+  // frame by frame, so its fixture runs without it.
+  const env = { ...process.env };
+  delete env.CI;
+  delete env.CONTINUOUS_INTEGRATION;
+  const child = Bun.spawn([process.execPath, fileURLToPath(new URL('./fixtures/tui-memory-soak.tsx', import.meta.url))], { env, stdout: 'pipe', stderr: 'pipe' });
   const timeout = setTimeout(() => child.kill('SIGKILL'), 110_000);
   try {
     const [out, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);

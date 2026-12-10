@@ -1,10 +1,10 @@
-import { randomFillSync } from 'crypto';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 import {
-  compareVersions, idleForUpdate, installVersion, launcherReopens, leavePlace, logWindowEvent, memoryFootprint, MEMORY_LIMIT_BYTES,
+  compareVersions, idleForUpdate, installVersion, launcherReopens, leavePlace, logWindowEvent, MEMORY_LIMIT_BYTES,
   newerInstall, QUIET_BEFORE_UPDATE_MS, takeResumedPlace, windowLogPath, type WindowActivity,
 } from '../src/window-update.ts';
 
@@ -111,16 +111,16 @@ test('only a window its launcher reopens can step aside, for a newer Seashell or
 });
 
 test("a window weighs itself as macOS does: everything it holds, compressed and swapped out too", () => {
-  const before = memoryFootprint();
+  const child = Bun.spawnSync([process.execPath, fileURLToPath(new URL('./fixtures/memory-footprint.ts', import.meta.url))], { stdout: 'pipe', stderr: 'pipe' });
+  if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+  const { before, after, held } = JSON.parse(child.stdout.toString().trim().split('\n').at(-1)!) as { before: number; after: number; held: number };
   expect(before).toBeGreaterThan(0);
-  // A normal window is nowhere near the limit.
+  // A fresh process is nowhere near the limit.
   expect(before).toBeLessThan(MEMORY_LIMIT_BYTES);
   // Memory it fills is counted at once.
-  // Random bytes: macOS compresses a page of one repeated byte almost to nothing under memory pressure.
-  const held = randomFillSync(Buffer.alloc(96 * 1024 ** 2));
-  expect(memoryFootprint() - before).toBeGreaterThan(64 * 1024 ** 2);
-  expect(held.length).toBe(96 * 1024 ** 2);
-});
+  expect(held).toBe(96 * 1024 ** 2);
+  expect(after - before).toBeGreaterThan(64 * 1024 ** 2);
+}, 30_000);
 
 test('the window log is beside the recorder\'s, and tests keep their own', () => {
   expect(windowLogPath({})).toEndWith(join('Library', 'Application Support', 'Sea Shell', 'Logs', 'window.jsonl'));
