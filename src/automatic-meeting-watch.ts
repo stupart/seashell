@@ -65,8 +65,10 @@ import {
   readMeetingAiSettings,
   loadMeetingArtifact,
   saveMeetingArtifact,
+  type MeetingAttendee,
 } from './meeting-artifact.ts';
 import { enrichMeeting } from './meeting-enrichment.ts';
+import { nameSpeakersFromScreen } from './screen-speakers.ts';
 import { applySpeakerLabels, EvidenceSpeakerLabeler, inviteeEvidence } from './speaker-labeling.ts';
 import { findTranscriptRecord, saveTranscriptRecord } from './transcript-library.ts';
 import type { TranscriptRecord } from './transcript-types.ts';
@@ -105,6 +107,8 @@ export interface AutomaticMeetingWatchDependencies {
   readonly startLiveTranscript?: typeof startBackgroundLiveTranscript;
   readonly finalizeCapture?: typeof finalizeCaptureTranscript;
   readonly enrich?: typeof enrichMeeting;
+  /** Names read off the call's video, before the notes are written; tests pass one that sends nothing real. */
+  readonly screenNames?: typeof nameSpeakersFromScreen;
   readonly consumeConsent?: typeof consumeMeetingConsent;
   readonly consumeCommand?: typeof consumeMeetingCommand;
   /** Notes typed with `seashell note` during a recording. */
@@ -267,6 +271,7 @@ export class AutomaticMeetingWatchService {
       startLiveTranscript: options.dependencies?.startLiveTranscript ?? startBackgroundLiveTranscript,
       finalizeCapture: options.dependencies?.finalizeCapture ?? finalizeCaptureTranscript,
       enrich: options.dependencies?.enrich ?? enrichMeeting,
+      screenNames: options.dependencies?.screenNames ?? nameSpeakersFromScreen,
       consumeConsent: options.dependencies?.consumeConsent ?? consumeMeetingConsent,
       consumeCommand: options.dependencies?.consumeCommand ?? consumeMeetingCommand,
       consumeNotes: options.dependencies?.consumeNotes ?? consumeNoteCommands,
@@ -1106,6 +1111,8 @@ export class AutomaticMeetingWatchService {
     if (ai) artifact = { ...artifact, ai };
     if (ownerNotes.length) artifact = { ...artifact, ownerNotes };
     saveMeetingArtifact(this.#libraryDir, artifact);
+    // Names on the call's tiles go on first, so the notes use them; a private meeting sends no frame.
+    if (!artifact.ai?.off) await this.nameFromScreen(record.id, proven ? candidate.calendar!.attendees : []);
     // Live analysis only helps while someone watches the call. After a
     // background meeting, replaying every window first would add minutes (19
     // sequential calls for a 36-minute meeting) before final notes start.
@@ -1153,6 +1160,24 @@ export class AutomaticMeetingWatchService {
       transcriptId: artifact.transcriptId,
       directory: saved.directory,
     });
+  }
+
+  /**
+   * Suggest names for the meeting's voices from its video (screen-speakers.ts).
+   * Optional, like the notes: a failure is logged, and the notes still come.
+   * The frames are taken while the gate is open, and stopped if a call starts.
+   */
+  private async nameFromScreen(transcriptId: string, attendees: readonly MeetingAttendee[]): Promise<void> {
+    try {
+      const result = await this.#dependencies.screenNames(this.#libraryDir, transcriptId, {
+        config: this.#config, finalizing: true, attendees, gate: this.#dependencies.heavyWork,
+      });
+      if (result.skipped?.startsWith('this AI engine')) this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
+        message: `Meeting ${transcriptId}: no names from the screen, ${result.skipped}.` });
+    } catch (error) {
+      this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
+        message: `Meeting ${transcriptId}: names from the screen failed: ${errorMessage(error)}` });
+    }
   }
 
   private markCapture(directory: string, state: BackgroundMeetingState, options?: BackgroundMeetingStatusOptions): void {

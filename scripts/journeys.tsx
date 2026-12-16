@@ -392,6 +392,22 @@ export const JOURNEYS: Journey[] = [
     ],
   },
   {
+    id: 'screen-names', title: 'Names from the screen', who: 'Someone whose call was recorded with video, and whose voices came back named.',
+    machine: 'ready', library: 'demo', narrow: true,
+    steps: [
+      { title: 'History', history: true, until: 'Acme', world: screenNames },
+      { title: 'The transcript reads the name', press: [ENTER, '2'], keys: 'Enter 2', until: 'Dana Whitfield',
+        note: "Speaker 1 talked alone while Meet's tile said Dana Whitfield; the transcript reads her name, and only voices still unnamed are counted." },
+      { title: 'Where each name came from', press: ['r'], keys: 'r', until: 'from the screen',
+        note: "Dana's name came from the call's video, Priya's from a voice named before. Each is a key from kept." },
+      { title: 'Kept', press: ['y'], keys: 'y', until: 'Kept Dana Whitfield', note: 'Keeping it teaches Seashell her voice, for calls without video.' },
+      { title: 'Speaker setup', press: [ESC, ',', ...Array(7).fill(DOWN), ENTER], narrowPress: [ENTER], keys: 'Esc , ↓ × 7 Enter',
+        until: 'Speaker setup', note: 'The switch is beside Google Meet names.' },
+      { title: 'What it sends', press: [DOWN], keys: '↓', until: 'Frames from your screen recording', note: 'One honest line.' },
+      { title: 'Turned off', press: [ENTER], keys: 'Enter', until: 'No frames are sent' },
+    ],
+  },
+  {
     id: 'after-call', title: 'Your notes, and a follow-up', who: 'Someone who wrote notes during a call and now owes the other side an email.',
     machine: 'ready', library: 'demo', narrow: true,
     steps: [
@@ -671,6 +687,15 @@ async function whosWho({ library }: Context) {
     { id: 'w1', type: 'speaker_identity', text: 'Speaker 1 is Dana Whitfield, their head of operations.', evidenceSegmentIds: ['s000001'], confidence: 0.7 } as never,
     { id: 'w2', type: 'speaker_identity', text: 'Speaker 2 is Priya, who runs IT at Acme.', evidenceSegmentIds: ['s000004'], confidence: 0.7 } as never);
   saveMeetingArtifact(library, artifact);
+}
+
+/** The Acme call was recorded with video, and its first voice was read off the screen as Dana Whitfield. */
+async function screenNames({ library }: Context) {
+  const { applyScreenSuggestions } = await import('../src/screen-speakers.ts');
+  const { findTranscriptRecord, saveTranscriptRecord } = await import('../src/transcript-library.ts');
+  const { record } = findTranscriptRecord(library, 'demo-acme');
+  const named = applyScreenSuggestions(record, new Map([['REMOTE_00', { name: 'Dana Whitfield', frames: 3, of: 4 }]]));
+  saveTranscriptRecord(library, named, { namesOnly: { from: 'Remote speaker 1', to: 'Dana Whitfield' } });
 }
 
 /** What the recorder says is coming up on the calendar: the next meeting, with past meetings to brief from, then tomorrow's. */

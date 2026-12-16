@@ -292,3 +292,19 @@ test('Briefs are on by default, wait quietly for a calendar and an AI, and say w
   expect((await byId({ ...calendarOk, engine: rev3 }, ready)).briefs).toMatchObject({ state: 'attention', summary: 'On · AI engine too old' });
   expect((await byId(calendarOk, { ...ready, briefs: { enabled: false } })).briefs).toMatchObject({ state: 'off', summary: 'Off', action: 'turn-on-briefs' });
 });
+
+test('names from the screen say plainly what they send, and wait calmly for video and an AI', async () => {
+  const status = async (config: Record<string, unknown>) => (await readFeatureStatuses({ config: config as never, libraryDir: '/fixture',
+    dependencies: healthy })).find(found => found.id === 'screen-names');
+  const routes = { meeting: { mode: 'post-session', routes: { reconciliation: { backend: 'claude-code', model: 'sonnet' }, chat: { backend: 'claude-code', model: 'sonnet' } } } };
+  expect(await status(routes)).toMatchObject({ label: 'Speaker names from the screen', state: 'ok', summary: 'On · read from meeting video',
+    detail: expect.stringContaining('Frames from your screen recording are sent to your meeting AI to read names.') });
+  expect(await status({ ...routes, speakers: { fromScreen: 'off' } })).toMatchObject({ state: 'off', summary: 'Off · no frames are sent' });
+  expect(await status({})).toMatchObject({ state: 'off', summary: 'On · waits for AI notes', command: 'seashell ai setup' });
+  expect(await status({ meeting: { ...routes.meeting, video: { enabled: false } } })).toMatchObject({ state: 'off', summary: 'On · waits for meeting video' });
+  // Beside the names from Meet, in seashell status.
+  const ids = (await readFeatureStatuses({ config: routes as never, libraryDir: '/fixture', dependencies: healthy })).map(found => found.id);
+  expect(ids.indexOf('screen-names')).toBe(ids.indexOf('meet-names') + 1);
+  expect(renderFeatureStatusTable(await readFeatureStatuses({ config: routes as never, libraryDir: '/fixture', dependencies: healthy })))
+    .toContain('✓ Speaker names from the screen');
+});

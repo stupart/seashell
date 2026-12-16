@@ -463,3 +463,22 @@ test('notes, briefs, drafts and vocabulary parse as a person types them', () => 
   expect(parseCliArgs(['vocabulary', '--json'])).toEqual({ kind: 'vocabulary', json: true });
   expect(() => parseCliArgs(['vocabulary', 'add'])).toThrow('Usage: seashell vocabulary');
 });
+
+describe('names from the screen CLI parsing', () => {
+  test('one or more meetings, or every one with video', () => {
+    expect(parseCliArgs(['speakers', 'from-screen', 'kickoff'])).toEqual({
+      kind: 'speaker-from-screen', ids: ['kickoff'], all: false, rewriteNotes: false, dryRun: false, noAi: false, json: false,
+    });
+    expect(parseCliArgs(['speakers', 'from-screen', '--all-with-video', '--rewrite-notes', '--json'])).toMatchObject({
+      ids: [], all: true, rewriteNotes: true, json: true,
+    });
+    expect(parseCliArgs(['speakers', 'from-screen', 'a', 'b', '--dry-run', '--no-ai'])).toMatchObject({ ids: ['a', 'b'], dryRun: true, noAi: true });
+  });
+  test('says what does not fit', () => {
+    expect(() => parseCliArgs(['speakers', 'from-screen'])).toThrow('Name one or more meetings, or --all-with-video');
+    expect(() => parseCliArgs(['speakers', 'from-screen', 'kickoff', '--all-with-video'])).toThrow('Name one or more meetings, or --all-with-video');
+    expect(() => parseCliArgs(['speakers', 'from-screen', 'kickoff', '--no-ai'])).toThrow('--no-ai only applies with --dry-run');
+    expect(() => parseCliArgs(['speakers', 'from-screen', 'kickoff', '--dry-run', '--rewrite-notes'])).toThrow('cannot be a dry run');
+    expect(() => parseCliArgs(['speakers', 'from-screen', 'kickoff', '--force'])).toThrow('Unknown option: --force');
+  });
+});

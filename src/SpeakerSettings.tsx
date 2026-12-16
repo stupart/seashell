@@ -4,6 +4,7 @@ import { KeyBar, Paragraph, Prompt, ScreenTitle, Toast } from './tui-chrome.tsx'
 import { diarizationEnvironment, diarizationStatus } from './diarization-environment.ts';
 import { setupDiarization, type SpeakerSetupResult } from './diarization-setup.ts';
 import { checkMeetConnection, requestMeetAccessibilityPermission, type MeetBrowserMode, type MeetProbe } from './meet-speakers.ts';
+import { SCREEN_NAMES_DETAIL } from './feature-status.ts';
 
 function meetStatusMessage(status: MeetProbe): string {
   if (status.state !== 'permission') return status.detail;
@@ -17,6 +18,9 @@ export default function SpeakerSettings(props: {
   browser: MeetBrowserMode | 'off';
   meetStatus?: MeetProbe;
   onBrowser: (browser: MeetBrowserMode | 'off') => void;
+  /** Names read off a call's video by the meeting AI (speakers.fromScreen). */
+  fromScreen?: boolean;
+  onFromScreen?: (on: boolean) => void;
   canIdentify: boolean;
   onIdentify: () => void;
   onClose: () => void;
@@ -40,10 +44,12 @@ export default function SpeakerSettings(props: {
   const request = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => request.current?.abort(), []);
   const meetOn = props.browser !== 'off';
-  type Action = 'meet' | 'voices' | 'redo';
+  type Action = 'meet' | 'screen' | 'voices' | 'redo';
+  const screenOn = props.fromScreen !== false;
   // One row per feature, named as Settings names it. The row says how it stands; the key bar says what Enter does to it.
   const entries: Array<[Action, string, string, string]> = [
     ['meet', 'Google Meet names', meetOn ? 'On' : 'Off', meetOn ? 'turn off' : 'turn on'],
+    ...(props.onFromScreen ? [['screen', 'Names from the screen', screenOn ? 'On' : 'Off', screenOn ? 'turn off' : 'turn on'] as [Action, string, string, string]] : []),
     ['voices', 'Who said what', ready ? 'Ready' : `Not set up · ${props.modelSize ?? '21 MB'}`, ready ? 'check' : 'download'],
     ...(props.canIdentify && ready ? [['redo', "Redo this meeting's speakers", 'Keeps the old version', 'redo'] as [Action, string, string, string]] : []),
   ];
@@ -100,6 +106,13 @@ export default function SpeakerSettings(props: {
         else { props.onBrowser('auto'); void checkMeet('auto', true); }
         return;
       }
+      // A switch, during a call too: it decides what the next finished call sends.
+      if (action === 'screen') {
+        props.onFromScreen?.(!screenOn);
+        setMessage(undefined);
+        setToast(screenOn ? 'Names from the screen off. No frames are sent.' : 'Names from the screen on.');
+        return;
+      }
       if (props.recording) { setMessage('Wait for the recording to finish, then come back here.'); return; }
       if (action === 'redo') { props.onIdentify(); return; }
       void setup(ready);
@@ -118,6 +131,7 @@ export default function SpeakerSettings(props: {
         <Paragraph width={width} text="Reads who is talking from Meet's People panel in Chrome. Keep it open." />
         {!message && props.meetStatus && meetOn && <Paragraph width={width} text={meetStatusMessage(props.meetStatus)} />}
       </>}
+      {selected[0] === 'screen' && <Paragraph width={width} text={SCREEN_NAMES_DETAIL} />}
       {selected[0] === 'voices' && (ready ? <>
         <Paragraph width={width} text="Numbers are not names. In a meeting's transcript, press r to name them." />
         <Paragraph width={width} dimColor text="Shared microphones and people talking over each other need review." />

@@ -1321,6 +1321,49 @@ say yes.
 
 Deleting the Voices folder forgets everyone.
 
+### Names from the screen
+
+Google Meet writes each person's name on their tile and rings the tile of
+whoever is talking. When a call was recorded with video, Seashell reads that
+after the call, before the notes are written, so the notes use the names. For
+each remote voice that spoke for 20 seconds or more, it takes up to four
+frames from the meeting's movie, spread across the call, at moments when that
+voice alone was talking: nobody else, you included, within a second and a
+half, at least two seconds into a stretch of five or more. One request sends
+the frames, your name and the invite's people to your meeting AI, which reads
+who is speaking in each (Claude Code reads them with Haiku). A name goes on a
+voice only when two frames or more agree on it, and they are two thirds of
+that voice's frames that showed someone speaking; frames with no call on
+screen, nobody speaking, you, a notetaker or bot, or an unsure reading are set
+aside. Two voices never get one name: the clearly stronger keeps it, and a tie
+names neither. Voices you named are never read, and you, computer audio and the
+unknown remote speaker never get a name.
+
+Each name is a suggestion, like one from a known voice: the transcript shows
+it, and in a meeting **R** marks it "from the screen". **Y** keeps it, which
+also teaches Seashell the voice, so calls without video know them too; **N**
+puts the number back. Naming changes no word or time, and notes already written
+stay, with their "Speaker 2" taking the name.
+
+The frames are written to a private temporary folder and deleted once read,
+whatever happens. They are taken at background priority and never during a
+call. A private meeting never sends one. Turn it off in Seashell under **,** →
+**Who said what** → **Names from the screen**, or in `config.json`:
+
+```json
+{ "speakers": { "fromScreen": "off" } }
+```
+
+For meetings recorded before this, or to read one again:
+
+```bash
+seashell speakers from-screen <id>                    # one meeting
+seashell speakers from-screen --all-with-video        # every meeting with video
+seashell speakers from-screen <id> --dry-run          # what it would suggest, and the votes; changes nothing
+seashell speakers from-screen <id> --dry-run --no-ai  # only the frames it would send; sends nothing
+seashell speakers from-screen <id> --rewrite-notes    # then writes the notes again, as g does
+```
+
 ### The Python engine
 
 On four AMI meetings (92 minutes, reference annotations, 0.25 s collar)
@@ -1551,7 +1594,9 @@ seashell ai test --json
   local. Explicitly consented cloud transcription uploads the selected audio.
 - Roster and active-speaker evidence stays local in the built-in identity pass.
 - Meeting video, when on, records only the call's window, or your whole
-  screen if you choose that, and stays on this Mac.
+  screen if you choose that, and stays on this Mac. After a call with AI on, a
+  few frames of it go to your meeting AI to read speakers' names, unless you
+  turn names from the screen off; a private meeting sends none.
 - Voiceprints of the people you name stay in
   `~/Library/Application Support/Sea Shell/Voices`, outside the transcript
   library, and are never uploaded or sent to an AI provider.

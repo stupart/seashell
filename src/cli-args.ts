@@ -159,6 +159,8 @@ export type CliCommand =
   | { kind: 'speaker-compare'; ids: string[]; last?: number; open: boolean; json: boolean }
   | { kind: 'speaker-use'; engine: 'auto' | 'native' | 'nemotron3'; json: boolean }
   | { kind: 'speaker-voices'; forget?: string; json: boolean }
+  /** Names read off meetings' video: these meetings, or every one with video. */
+  | { kind: 'speaker-from-screen'; ids: string[]; all: boolean; rewriteNotes: boolean; dryRun: boolean; noAi: boolean; json: boolean }
   | { kind: 'setup'; autostart: boolean; json: boolean }
   | { kind: 'speaker-setup'; login: boolean; check: boolean; json: boolean }
   | { kind: 'update'; check: boolean; json: boolean }
@@ -1000,9 +1002,22 @@ export function parseCliArgs(args: string[]): CliCommand {
     };
   }
   if (args[0] === 'speakers') {
-    const usage = 'Usage: seashell speakers compare [<id> ...] [--last <n>] [--open] [--json] | seashell speakers use <auto|nemotron3|community-1> [--json] | seashell speakers voices [forget <name>] [--json]';
+    const usage = 'Usage: seashell speakers compare [<id> ...] [--last <n>] [--open] [--json] | seashell speakers use <auto|nemotron3|community-1> [--json] | seashell speakers voices [forget <name>] [--json] | seashell speakers from-screen [<id> ... | --all-with-video] [--rewrite-notes] [--dry-run [--no-ai]] [--json]';
     const json = args.includes('--json');
     const rest = args.slice(1).filter((arg) => arg !== '--json');
+    if (rest[0] === 'from-screen') {
+      const flags = new Set(['--all-with-video', '--rewrite-notes', '--dry-run', '--no-ai']);
+      const ids = rest.slice(1).filter((arg) => !flags.has(arg));
+      if (ids.some((arg) => arg.startsWith('-'))) throw new Error(`Unknown option: ${ids.find((arg) => arg.startsWith('-'))}\n${usage}`);
+      const all = rest.includes('--all-with-video');
+      const dryRun = rest.includes('--dry-run');
+      const noAi = rest.includes('--no-ai');
+      const rewriteNotes = rest.includes('--rewrite-notes');
+      if (all === (ids.length > 0)) throw new Error('Name one or more meetings, or --all-with-video');
+      if (noAi && !dryRun) throw new Error('--no-ai only applies with --dry-run');
+      if (rewriteNotes && dryRun) throw new Error('--rewrite-notes changes the notes, so it cannot be a dry run');
+      return { kind: 'speaker-from-screen', ids, all, rewriteNotes, dryRun, noAi, json };
+    }
     if (rest[0] === 'use' && rest.length === 2) {
       if (rest[1] === 'auto') return { kind: 'speaker-use', engine: 'auto', json };
       if (rest[1] === 'nemotron3') return { kind: 'speaker-use', engine: 'nemotron3', json };
@@ -1122,6 +1137,8 @@ Usage:
   seashell speakers compare [--last <n>]    Try Nemotron 3 on past calls and listen where the engines disagree
   seashell speakers use <engine>            Separate voices with auto (both), nemotron3 or community-1
   seashell speakers voices [forget <name>]  People Sea Shell knows by voice, or forget one
+  seashell speakers from-screen <id> | --all-with-video [--rewrite-notes] [--dry-run [--no-ai]]
+                                            Suggest names read off a meeting's video by your meeting AI
   seashell doctor [--json]                  Check dependencies and models
   seashell capabilities [--json]            Describe optional engine capabilities
   seashell update [--check] [--json]        Update Sea Shell or show package-manager guidance

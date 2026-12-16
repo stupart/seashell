@@ -108,7 +108,9 @@ import { listVoiceprints } from './voiceprints.ts';
 import { initializeFirstInstall } from './first-install.ts';
 import { SCREEN_CAPTURE_HELPER, screenCapturePermission, screenFilmedNotifier } from './video-capture.ts';
 import { clearVideoRequest, DEFAULT_MEETING_VIDEO, startRecordingWithVideo } from './video-recording.ts';
-import { openMeetingVideo } from './video-meeting.ts';
+import { openMeetingVideo, videoMapIn } from './video-meeting.ts';
+import { heavyWork } from './heavy-work.ts';
+import { nameSpeakersFromScreen, renderScreenNames, type ScreenNamesResult } from './screen-speakers.ts';
 import { testMeetingAi, type MeetingAiRole } from './humain-client.ts';
 import { ensurePromptsDirectory, listPrompts, resetPrompt } from './prompts.ts';
 import { ensureExtractorsDirectory, loadExtractors, runAutomaticExtractors, runExtractor } from './extractors.ts';
@@ -351,6 +353,71 @@ async function executeCleanPhantoms(libraryDir: string, ids: string[], dryRun: b
     ...(!dryRun && total ? ['Each old transcript is in its meeting\'s history folder. Notes were kept and marked as possibly out of date.'] : []),
   ].join('\n'));
   return 0;
+}
+
+/**
+ * Names read off saved meetings' video, one meeting at a time. This process
+ * holds its own heavy-work gate while the recorder says it is recording, so no
+ * frame is taken during a call. --rewrite-notes writes a meeting's notes again
+ * once it has new names, as g does in the app.
+ */
+async function executeScreenNames(command: Extract<CliCommand, { kind: 'speaker-from-screen' }>): Promise<number> {
+  const config = loadConfig();
+  const libraryDir = resolveLibraryDir(undefined, process.env, config);
+  const status = (message: string) => { if (!command.json) process.stderr.write(`${message}\n`); };
+  const entries = listTranscriptRecords(libraryDir);
+  const missing = command.ids.find((id) => !entries.some((entry) => entry.id === id));
+  if (missing) throw new Error(`Transcript not found: ${missing}`);
+  const ids = command.all ? entries.filter((entry) => { try { return Boolean(videoMapIn(entry.directory)); } catch { return false; } })
+    .map((entry) => entry.id) : command.ids;
+  const onCall = () => readBackgroundWatchStatus(libraryDir)?.phase === 'recording';
+  const follow = () => { if (onCall()) heavyWork.hold(); else heavyWork.release(); };
+  follow();
+  if (heavyWork.held) status('A call is being recorded. Frames are taken once it ends.');
+  const watching = setInterval(follow, 2_000);
+  watching.unref();
+  const results: ScreenNamesResult[] = [];
+  const rewritten: string[] = [];
+  const failures: string[] = [];
+  try {
+    for (const id of ids) {
+      const title = entries.find((entry) => entry.id === id)?.title ?? id;
+      status(`${title}…`);
+      try {
+        const result = await nameSpeakersFromScreen(libraryDir, id, { config, dryRun: command.dryRun, noAi: command.noAi, onStatus: status });
+        results.push(result);
+        const route = resolveMeetingRoute(config.meeting, 'reconciliation');
+        if (command.rewriteNotes && result.named.length && route) {
+          status('Writing the notes again…');
+          const artifact = loadMeetingArtifact(libraryDir, id);
+          const written = await enrichMeeting(libraryDir, id, {
+            mode: 'post-session', routes: { reconciliation: route },
+            context: { ...buildMeetingContext(config.meeting?.contextFiles, artifact?.calendar), attendees: artifact?.attendees ?? [] },
+            onStatus: status,
+          });
+          if (written.analysis?.final) await runAutomaticExtractors(libraryDir, id, { route, onStatus: status });
+          rewritten.push(id);
+        }
+      } catch (error) {
+        failures.push(`${title} (${id}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  } finally {
+    clearInterval(watching);
+    heavyWork.release();
+  }
+  if (command.json) {
+    print(JSON.stringify({ dryRun: command.dryRun, noAi: command.noAi, meetings: results, rewritten, failures }, null, 2));
+  } else {
+    print([
+      ...(results.length || !failures.length ? [renderScreenNames(results, { dryRun: command.dryRun, noAi: command.noAi })] : []),
+      ...(rewritten.length ? [`Notes written again for ${rewritten.length} ${rewritten.length === 1 ? 'meeting' : 'meetings'}.`] : []),
+      ...(command.rewriteNotes && !rewritten.length && results.some((result) => result.named.length) && !resolveMeetingRoute(config.meeting, 'reconciliation')
+        ? ['Choose an AI for notes to write them again: seashell ai setup'] : []),
+      ...(failures.length ? [...results.length ? [''] : [], ...failures.map((failure) => `Failed: ${failure}`)] : []),
+    ].join('\n'));
+  }
+  return failures.length ? 1 : 0;
 }
 
 interface DoctorCheck {
@@ -1313,6 +1380,8 @@ Node ${node.version}. Provider/model readiness is separate; run seashell ai prov
           '', 'Voiceprints stay on this Mac. Forget one: seashell speakers voices forget <name>'].join('\n'));
       return 0;
     }
+    case 'speaker-from-screen':
+      return executeScreenNames(command);
     case 'speaker-use': {
       const result = await setupDiarization({ login: false, check: false, engine: command.engine, onStatus: (message) => { if (!command.json) process.stderr.write(`${message}\n`); } });
       if (!result.ready) throw new Error(result.nextStep ?? result.detail);
