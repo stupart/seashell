@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { loadConfig, resolveMeetingRoute, updateMeetingConfig } from '../src/config.ts';
+import { loadConfig, resolveMeetingRoute, speakerNamesFromScreen, updateMeetingConfig, updateSpeakerEngine, updateSpeakersConfig } from '../src/config.ts';
 import { DEFAULT_MEETING_VIDEO } from '../src/video-recording.ts';
 
 const roots: string[] = [];
@@ -198,4 +198,19 @@ test('briefs before meetings are on unless turned off, and the setting is checke
     writeFileSync(path, JSON.stringify({ meeting: { briefs: { lead: 15 } } }));
     expect(() => loadConfig(path)).toThrow('meeting.briefs.lead is not supported');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('names from the screen are on unless turned off, and changing the engine keeps the choice', () => {
+  const root = mkdtempSync(join(tmpdir(), 'seashell-config-screen-'));
+  roots.push(root);
+  const path = join(root, 'config.json');
+  expect(speakerNamesFromScreen(loadConfig(path))).toBe(true);
+  expect(updateSpeakersConfig({ fromScreen: 'off' }, path)).toEqual({ speakers: { fromScreen: 'off' } });
+  expect(speakerNamesFromScreen(loadConfig(path))).toBe(false);
+  updateSpeakerEngine('nemotron3', path);
+  expect(loadConfig(path).speakers).toEqual({ engine: 'nemotron3', fromScreen: 'off' });
+  updateSpeakersConfig({ fromScreen: 'ai' }, path);
+  expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ speakers: { engine: 'nemotron3', fromScreen: 'ai' } });
+  writeFileSync(path, JSON.stringify({ speakers: { fromScreen: 'yes' } }));
+  expect(() => loadConfig(path)).toThrow('speakers.fromScreen must be ai or off');
 });

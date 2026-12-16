@@ -13,8 +13,10 @@ import {
  * extract runs one owner-written extractor over a finished meeting. brief
  * prepares the owner for an upcoming meeting from past ones; draft writes a
  * follow-up email or Slack message from one meeting. Both need revision 4.
+ * screen-speakers reads, from frames of a call's video, who is speaking and
+ * who is on it (src/screen-speakers.ts).
  */
-export type HumainMeetingAction = 'observe' | 'reconcile' | 'chat' | 'extract' | 'brief' | 'draft';
+export type HumainMeetingAction = 'observe' | 'reconcile' | 'chat' | 'extract' | 'brief' | 'draft' | 'screen-speakers';
 export type HumainBackend = 'codex' | 'claude-code' | 'openrouter' | 'local-openai';
 
 export interface HumainMeetingRoute {
