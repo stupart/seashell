@@ -103,8 +103,9 @@ setInterval(() => {}, 100);
       const outcome = await Promise.race([capture.done.then(() => 'stopped'), Bun.sleep(7_000).then(() => 'hung')]);
       expect(outcome).toBe('stopped');
       expect(performance.now() - stoppingAt).toBeLessThan(6_000);
-      // The relaunched copy went with it.
-      await Bun.sleep(50);
+      // The relaunched copy went with it: the signal is sent, and on a loaded Mac the copy can take a moment to go.
+      const goneBy = Date.now() + 2_000;
+      while (alive(pid!) && Date.now() < goneBy) await Bun.sleep(20);
       expect(alive(pid!)).toBe(false);
     } finally {
       if (pid !== undefined && alive(pid)) process.kill(pid, 'SIGKILL');

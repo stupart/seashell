@@ -10,7 +10,7 @@ import { loadCaptureSession } from './capture-session.ts';
 import type { SeashellConfig } from './config.ts';
 import { diarizationStatus } from './diarization-environment.ts';
 import { meetingEngineActions, olderThanRevision4, resolveHumainExecutable, type MeetingEngineCheck } from './humain-client.ts';
-import { briefsEnabled } from './config.ts';
+import { briefsEnabled, speakerNamesFromScreen } from './config.ts';
 import { loadVocabulary, vocabularyPath } from './vocabulary.ts';
 import { meetingLaunchAtLoginStatus } from './launch-at-login.ts';
 import { loadMeetingTemplates, loadProfile, templatesDirectory } from './meeting-templates.ts';
@@ -37,7 +37,7 @@ export type FeatureAction = 'enable-recorder' | 'connect-meet' | 'allow-micropho
   | 'open-extractors' | 'open-automations' | 'turn-on-video' | 'allow-screen-recording' | 'check-computer-audio'
   | 'open-vocabulary' | 'turn-on-briefs';
 export type FeatureId = 'recorder' | 'detection' | 'microphone' | 'computer-audio' | 'transcription'
-  | 'meet-names' | 'speaker-separation' | 'voices' | 'ai-notes' | 'notes-templates' | 'prompts' | 'vocabulary' | 'extractors' | 'automations'
+  | 'meet-names' | 'screen-names' | 'speaker-separation' | 'voices' | 'ai-notes' | 'notes-templates' | 'prompts' | 'vocabulary' | 'extractors' | 'automations'
   | 'briefs' | 'calendar' | 'video';
 
 export interface FeatureStatus {
@@ -359,6 +359,10 @@ export async function readFeatureStatuses(options: {
     : { state: 'ok', summary: `Using ${backends.map(providerName).join(' + ')}`, action: 'open-ai', detail: aiDetail } as const),
   });
 
+  // Beside the names from Meet, which it reads the same tiles for.
+  statuses.splice(statuses.findIndex(status => status.id === 'meet-names') + 1, 0,
+    screenNamesStatus(speakerNamesFromScreen(options.config), videoOn, aiConfigured && engine));
+
   statuses.push(templatesStatus(options.libraryDir));
   const vocabulary = loadVocabulary(options.libraryDir);
   statuses.push(promptsStatus(options.libraryDir), vocabularyStatus(options.libraryDir, vocabulary, older),
@@ -436,6 +440,23 @@ function videoStatus(on: boolean, permission: HelperPermissionStatus | undefined
     detail: `${detail} Until macOS allows it, calls record audio only.`,
     fix: 'Allow Seashell Screen Capture in Privacy & Security → Screen & System Audio Recording.',
     action: 'allow-screen-recording', command: 'seashell meeting video setup' };
+}
+
+/** What names from the screen send, said once wherever the setting is: in Speaker setup and here. */
+export const SCREEN_NAMES_DETAIL = 'Frames from your screen recording are sent to your meeting AI to read names.';
+
+/**
+ * Names read off a call's video: on unless turned off, and only as useful as
+ * the video and the AI it needs. Never something to check: until both are
+ * there it simply waits, and Speaker setup turns it off.
+ */
+function screenNamesStatus(on: boolean, videoOn: boolean, aiReady: boolean): FeatureStatus {
+  const base = { id: 'screen-names', label: 'Speaker names from the screen', optional: true, action: 'open-speakers',
+    detail: `${SCREEN_NAMES_DETAIL} Only for calls with video and AI on; a private meeting sends none. Each name is a suggestion, a key from kept.` } as const;
+  if (!on) return { ...base, state: 'off', summary: 'Off · no frames are sent' };
+  if (!videoOn) return { ...base, state: 'off', summary: 'On · waits for meeting video', fix: 'Turn meeting video on.', command: 'seashell meeting video on' };
+  if (!aiReady) return { ...base, state: 'off', summary: 'On · waits for AI notes', fix: 'Choose which AI writes your notes.', command: 'seashell ai setup' };
+  return { ...base, state: 'ok', summary: 'On · read from meeting video' };
 }
 
 /** People Seashell recognises by voice. */

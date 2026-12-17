@@ -34,12 +34,25 @@ export interface Speaker {
   suggestion?: SpeakerSuggestion;
 }
 
-/** A name matched from a known voice (src/voiceprints.ts), not given by a person. */
-export interface SpeakerSuggestion {
+/** A name Sea Shell proposed rather than a person gave: from a known voice, or read off the call's video. */
+export type SpeakerSuggestion = VoiceSuggestion | ScreenSuggestion;
+
+/** A name matched from a known voice (src/voiceprints.ts). */
+export interface VoiceSuggestion {
   source: 'voice';
   /** The label before the suggestion; renaming back to it undoes the suggestion. */
   previous: string;
   similarity: number;
+}
+
+/** A name the meeting's video showed speaking while only this voice talked (src/screen-speakers.ts). */
+export interface ScreenSuggestion {
+  source: 'screen';
+  /** The label before the suggestion; renaming back to it undoes the suggestion. */
+  previous: string;
+  /** Frames that showed this name speaking, of the frames that showed anyone. */
+  frames: number;
+  of: number;
 }
 
 export interface ActionItem {

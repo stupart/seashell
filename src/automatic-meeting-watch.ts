@@ -65,8 +65,10 @@ import {
   readMeetingAiSettings,
   loadMeetingArtifact,
   saveMeetingArtifact,
+  type MeetingAttendee,
 } from './meeting-artifact.ts';
 import { enrichMeeting } from './meeting-enrichment.ts';
+import { nameSpeakersFromScreen } from './screen-speakers.ts';
 import { applySpeakerLabels, EvidenceSpeakerLabeler, inviteeEvidence } from './speaker-labeling.ts';
 import { findTranscriptRecord, saveTranscriptRecord } from './transcript-library.ts';
 import type { TranscriptRecord } from './transcript-types.ts';
@@ -105,6 +107,8 @@ export interface AutomaticMeetingWatchDependencies {
   readonly startLiveTranscript?: typeof startBackgroundLiveTranscript;
   readonly finalizeCapture?: typeof finalizeCaptureTranscript;
   readonly enrich?: typeof enrichMeeting;
+  /** Names read off the call's video, before the notes are written; tests pass one that sends nothing real. */
+  readonly screenNames?: typeof nameSpeakersFromScreen;
   readonly consumeConsent?: typeof consumeMeetingConsent;
   readonly consumeCommand?: typeof consumeMeetingCommand;
   /** Notes typed with `seashell note` during a recording. */
@@ -216,6 +220,8 @@ export class AutomaticMeetingWatchService {
   /** A stopped meeting whose final pass waits briefly in case the call resumes. */
   #parked?: ParkedMeeting;
   #finalizationTail: Promise<void> = Promise.resolve();
+  /** Meetings queued for, or in, their final pass: notes and names are written then, and a restart would cut them off. */
+  #finalizing = 0;
   /** Final passes waiting for every recording, and every meeting paused for resume, to end. */
   #quietWaiters: Array<() => void> = [];
   #calendarCache?: { readAtUnixMs: number; events: Awaited<ReturnType<typeof readMacCalendarEventsAsync>> };
@@ -267,6 +273,7 @@ export class AutomaticMeetingWatchService {
       startLiveTranscript: options.dependencies?.startLiveTranscript ?? startBackgroundLiveTranscript,
       finalizeCapture: options.dependencies?.finalizeCapture ?? finalizeCaptureTranscript,
       enrich: options.dependencies?.enrich ?? enrichMeeting,
+      screenNames: options.dependencies?.screenNames ?? nameSpeakersFromScreen,
       consumeConsent: options.dependencies?.consumeConsent ?? consumeMeetingConsent,
       consumeCommand: options.dependencies?.consumeCommand ?? consumeMeetingCommand,
       consumeNotes: options.dependencies?.consumeNotes ?? consumeNoteCommands,
@@ -282,9 +289,10 @@ export class AutomaticMeetingWatchService {
     return this.#controller.state.phase;
   }
 
-  /** No meeting is recording, paused for resume, awaiting consent or being confirmed, and nobody is on a call. */
+  /** No meeting is recording, paused for resume, awaiting consent, being confirmed or being finished, and nobody is on a call. */
   get idle(): boolean {
-    return !this.#active && !this.#parked && this.#controller.state.phase === 'watching' && !this.#dependencies.heavyWork.held;
+    return !this.#active && !this.#parked && this.#finalizing === 0 && this.#controller.state.phase === 'watching' &&
+      !this.#dependencies.heavyWork.held;
   }
 
   async pollOnce(): Promise<MeetingAutomationAction> {
@@ -1058,6 +1066,7 @@ export class AutomaticMeetingWatchService {
       if (!this.quiet) await this.untilQuiet();
       return this.finalize(meeting.candidate, meeting.capture);
     };
+    this.#finalizing += 1;
     this.#finalizationTail = this.#finalizationTail.then(task, task).catch((error: unknown) => {
       this.markCapture(meeting.directory, 'failed');
       this.emit({
@@ -1065,7 +1074,7 @@ export class AutomaticMeetingWatchService {
         at: this.#dependencies.now().toISOString(),
         message: `Meeting ${meeting.capture.sessionId} remains recoverable: ${errorMessage(error)}`,
       });
-    });
+    }).finally(() => { this.#finalizing -= 1; });
   }
 
   private async finalize(
@@ -1106,6 +1115,8 @@ export class AutomaticMeetingWatchService {
     if (ai) artifact = { ...artifact, ai };
     if (ownerNotes.length) artifact = { ...artifact, ownerNotes };
     saveMeetingArtifact(this.#libraryDir, artifact);
+    // Names on the call's tiles go on first, so the notes use them; a private meeting sends no frame.
+    if (!artifact.ai?.off) await this.nameFromScreen(record.id, proven ? candidate.calendar!.attendees : []);
     // Live analysis only helps while someone watches the call. After a
     // background meeting, replaying every window first would add minutes (19
     // sequential calls for a 36-minute meeting) before final notes start.
@@ -1153,6 +1164,24 @@ export class AutomaticMeetingWatchService {
       transcriptId: artifact.transcriptId,
       directory: saved.directory,
     });
+  }
+
+  /**
+   * Suggest names for the meeting's voices from its video (screen-speakers.ts).
+   * Optional, like the notes: a failure is logged, and the notes still come.
+   * The frames are taken while the gate is open, and stopped if a call starts.
+   */
+  private async nameFromScreen(transcriptId: string, attendees: readonly MeetingAttendee[]): Promise<void> {
+    try {
+      const result = await this.#dependencies.screenNames(this.#libraryDir, transcriptId, {
+        config: this.#config, finalizing: true, attendees, gate: this.#dependencies.heavyWork,
+      });
+      if (result.skipped?.startsWith('this AI engine')) this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
+        message: `Meeting ${transcriptId}: no names from the screen, ${result.skipped}.` });
+    } catch (error) {
+      this.emit({ type: 'watch.warning', at: this.#dependencies.now().toISOString(),
+        message: `Meeting ${transcriptId}: names from the screen failed: ${errorMessage(error)}` });
+    }
   }
 
   private markCapture(directory: string, state: BackgroundMeetingState, options?: BackgroundMeetingStatusOptions): void {

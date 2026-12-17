@@ -31,6 +31,7 @@ This document is an engineering posture, not legal advice or a certification.
 | Humain via Codex or Claude Code | Remote subscription service | Transcript and approved context leave the device |
 | Humain via OpenRouter | Remote gateway/provider | Transcript and approved context leave the device |
 | Cloud STT | Remote gateway/provider | Audio chunks leave the device only with explicit config consent |
+| Names from the screen | Meeting AI route (Humain) | Up to 32 frames of a call's video, your name and the invite's names leave the device after a call with AI on; off with `speakers.fromScreen: "off"`, never for a private meeting |
 
 New Sea Shell artifact files are written with per-user permissions. The
 background watcher does not load Whisper while idle or during capture, does not

@@ -43,6 +43,8 @@ export const MENU_LABEL: Record<FeatureId, string> = {
   'computer-audio': 'Computer audio',
   transcription: 'Transcription',
   'meet-names': 'Google Meet names',
+  // In Speaker setup, not the list: it is a switch beside Google Meet names there.
+  'screen-names': 'Names from the screen',
   'speaker-separation': 'Who said what',
   voices: 'Saved voices',
   'ai-notes': 'AI notes',

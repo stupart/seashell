@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — names from the screen
+
+- **Speakers get real names from the call's video.** Google Meet writes each
+  person's name on their tile and rings whoever is talking, and a call recorded
+  with video has that on film. After the call, before the notes, Seashell takes
+  a few frames at moments when one remote voice talked alone and asks the
+  meeting AI who is speaking in each. A name two or more frames agree on, two
+  thirds of that voice's frames at least, is suggested for the voice; the notes
+  use it. In a meeting, **R** marks it "from the screen", and keeping it
+  teaches Seashell the voice for calls without video.
+- **What it sends, said once.** Frames from your screen recording are sent to
+  your meeting AI to read names: only for calls with video and AI on, never for
+  a private meeting, deleted from this Mac once read. Turn it off under
+  **Who said what** → **Names from the screen**, or with
+  `"speakers": { "fromScreen": "off" }`. `seashell status` shows it.
+- **Past meetings too.** `seashell speakers from-screen <id>` or
+  `--all-with-video` reads meetings already recorded; `--dry-run` shows the
+  votes and changes nothing, `--no-ai` with it sends nothing, and
+  `--rewrite-notes` writes the notes again with the names.
+
 ## Unreleased — a window that stays light
 
 - **The window no longer grows for as long as it is open.** It ran React's

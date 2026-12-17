@@ -95,6 +95,8 @@ function parseRoute(value: unknown, label: string): HumainMeetingRoute | undefin
 }
 
 export type SpeakerEngineName = 'auto' | 'native' | 'nemotron3' | 'pyannote';
+/** Whether the meeting AI reads speakers' names off a call's video (screen-speakers.ts): on unless turned off. */
+export type SpeakerNamesFromScreen = 'ai' | 'off';
 
 export interface SeashellConfig {
   libraryDir?: string;
@@ -102,7 +104,7 @@ export interface SeashellConfig {
   meeting?: SeashellMeetingConfig;
   transcription?: TranscriptionRoutingConfig;
   /** Local speaker separation: auto (both Core ML engines, the default), native (community-1), nemotron3 (NVIDIA) or pyannote (Python). */
-  speakers?: { engine?: SpeakerEngineName };
+  speakers?: { engine?: SpeakerEngineName; fromScreen?: SpeakerNamesFromScreen };
 }
 
 function optionalPositiveInteger(value: unknown, label: string): number | undefined {
@@ -471,6 +473,9 @@ export function loadConfig(path = defaultConfigPath()): SeashellConfig {
       (speakers.engine !== undefined && !['auto', 'native', 'nemotron3', 'pyannote'].includes(speakers.engine as string)))) {
     throw new Error('Sea Shell config speakers.engine must be auto, native, nemotron3 or pyannote');
   }
+  if (speakers?.fromScreen !== undefined && !['ai', 'off'].includes(speakers.fromScreen as string)) {
+    throw new Error('Sea Shell config speakers.fromScreen must be ai or off');
+  }
   return {
     ...(typeof candidate.libraryDir === 'string' ? { libraryDir: candidate.libraryDir } : {}),
     ...(typeof candidate.saveByDefault === 'boolean'
@@ -482,8 +487,16 @@ export function loadConfig(path = defaultConfigPath()): SeashellConfig {
     ...(parseTranscriptionConfig(candidate.transcription) === undefined
       ? {}
       : { transcription: parseTranscriptionConfig(candidate.transcription) as TranscriptionRoutingConfig }),
-    ...(speakers?.engine ? { speakers: { engine: speakers.engine as SpeakerEngineName } } : {}),
+    ...(speakers?.engine || speakers?.fromScreen ? { speakers: {
+      ...(speakers.engine ? { engine: speakers.engine as SpeakerEngineName } : {}),
+      ...(speakers.fromScreen ? { fromScreen: speakers.fromScreen as SpeakerNamesFromScreen } : {}),
+    } } : {}),
   };
+}
+
+/** Names come from the screen unless the owner turned it off. */
+export function speakerNamesFromScreen(config: SeashellConfig): boolean {
+  return config.speakers?.fromScreen !== 'off';
 }
 
 function expandHome(path: string): string {
@@ -528,12 +541,21 @@ function writeConfigFile(path: string, next: Record<string, unknown>): void {
 }
 
 export function updateSpeakerEngine(engine: SpeakerEngineName, path = defaultConfigPath()): void {
+  updateSpeakersConfig({ engine }, path);
+}
+
+/** Change one speaker setting, keeping the others. */
+export function updateSpeakersConfig(
+  patch: { engine?: SpeakerEngineName; fromScreen?: SpeakerNamesFromScreen }, path = defaultConfigPath(),
+): SeashellConfig {
   let raw: Record<string, unknown> = {};
   if (existsSync(path)) {
     loadConfig(path);
     raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
   }
-  writeConfigFile(path, { ...raw, speakers: { engine } });
+  const current = raw.speakers && typeof raw.speakers === 'object' && !Array.isArray(raw.speakers) ? raw.speakers as Record<string, unknown> : {};
+  writeConfigFile(path, { ...raw, speakers: { ...current, ...patch } });
+  return loadConfig(path);
 }
 
 export function updateMeetingConfig(

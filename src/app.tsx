@@ -16,6 +16,8 @@ import {
   resolveLibraryDir,
   resolveMeetingRoute,
   resolveSaveByDefault,
+  speakerNamesFromScreen,
+  updateSpeakersConfig,
 } from './config.ts';
 import {
   findTranscriptRecord,
@@ -1622,9 +1624,9 @@ export default function App(props: {
   /** Who's who names said not to be someone, by meeting, speaker and name, so n is not asked again. */
   const [declinedNames, setDeclinedNames] = useState<ReadonlySet<string>>(() => new Set());
   const declinedKey = (speakerId: string, name: string) => `${currentRecord?.id}\n${speakerId}\n${name}`;
-  /** A name the picker suggests: from a voice named before, already in place, or from Who's who, not yet. */
-  const nameSuggestion = (speaker: TranscriptRecord['speakers'][number]): { name: string; from: 'voice' | 'notes' } | undefined => {
-    if (speaker.suggestion) return { name: speaker.label, from: 'voice' };
+  /** A name the picker suggests: from a voice named before or the call's video, already in place, or from Who's who, not yet. */
+  const nameSuggestion = (speaker: TranscriptRecord['speakers'][number]): { name: string; from: 'voice' | 'screen' | 'notes' } | undefined => {
+    if (speaker.suggestion) return { name: speaker.label, from: speaker.suggestion.source };
     const named = whosWho.get(speaker.id);
     return named && !declinedNames.has(declinedKey(speaker.id, named)) ? { name: named, from: 'notes' } : undefined;
   };
@@ -3033,6 +3035,12 @@ export default function App(props: {
       setConfig(current => ({ ...current, meeting: { ...current.meeting, speakerBrowser: browser } }));
       setMeetSpeakerStatus(undefined);
     }}
+    fromScreen={speakerNamesFromScreen(config)}
+    onFromScreen={(on) => {
+      const fromScreen = on ? 'ai' as const : 'off' as const;
+      updateSpeakersConfig({ fromScreen });
+      setConfig(current => ({ ...current, speakers: { ...current.speakers, fromScreen } }));
+    }}
     canIdentify={view === 'record' && Boolean(selectedRecord) && !currentRecordBusy}
     onClose={() => { setSpeakerSetupOpen(false); closeSubSettings(); }}
     onIdentify={() => {
@@ -3250,10 +3258,13 @@ export default function App(props: {
   const namedSpeakers = currentRecord?.speakers ?? [];
   const speakerName = (speaker: (typeof namedSpeakers)[number]) => {
     const suggestion = nameSuggestion(speaker);
-    return suggestion ? `${speakerDisplayName(speaker.id, suggestion.name)} · suggested` : speakerDisplayName(speaker.id, speaker.label);
+    return suggestion ? `${speakerDisplayName(speaker.id, suggestion.name)} · ${suggestion.from === 'screen' ? 'from the screen' : 'suggested'}`
+      : speakerDisplayName(speaker.id, speaker.label);
   };
   // Where the suggested names come from, said once under the list.
   const suggestedFrom = new Set(namedSpeakers.flatMap((speaker) => nameSuggestion(speaker)?.from ?? []));
+  const suggestedWhere = ([['voice', 'voices you named before'], ['screen', "the call's video"], ['notes', "Who's who in the notes"]] as const)
+    .flatMap(([from, words]) => suggestedFrom.has(from) ? [words] : []);
   const speakerColumn = Math.min(32, Math.max(18, ...namedSpeakers.map((speaker) => speakerName(speaker).length))) + 2;
   const speakerSheet = speakerPickerOpen && currentRecord ? <Sheet>
     {namedSpeakers.map((speaker, index) => {
@@ -3268,9 +3279,9 @@ export default function App(props: {
       <Text dimColor>From the invite</Text>
       {inviteNames.map((name, index) => <Text key={name}><Text bold>{index + 1}</Text> {name}</Text>)}
     </Box>}
-    {suggestedFrom.size > 0 && <Box marginTop={1}>
-      <Paragraph width={sheetColumns} dimColor text={suggestedFrom.size > 1 ? "Suggested names come from voices you named before, and from Who's who in the notes."
-        : suggestedFrom.has('notes') ? "Suggested names come from Who's who in the notes." : 'Suggested names come from voices you named before.'} />
+    {suggestedWhere.length > 0 && <Box marginTop={1}>
+      <Paragraph width={sheetColumns} dimColor text={`Suggested names come from ${suggestedWhere.length > 1
+        ? `${suggestedWhere.slice(0, -1).join(', ')}, and from ${suggestedWhere.at(-1)}` : suggestedWhere[0]}.`} />
     </Box>}
   </Sheet> : null;
   // Coming up: when, what, and whether its brief is ready or has nothing to read.
