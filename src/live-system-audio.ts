@@ -358,7 +358,10 @@ export interface PcmChunk {
 /** Split a raw signed-16-bit mono stream without losing bytes across process chunks. */
 export class PcmS16leChunker {
   private pending = Buffer.alloc(0);
+  /** Frames before pending: emitted in chunks, or dropped (dropUntil). */
   private emittedFrames = 0;
+  /** Frames before this are dropped, those still to arrive too. */
+  private keepFrom = 0;
   private sequence = 0;
   private readonly bytesPerChunk: number;
 
@@ -375,6 +378,7 @@ export class PcmS16leChunker {
   append(data: Uint8Array): readonly PcmChunk[] {
     if (data.byteLength === 0) return [];
     this.pending = Buffer.concat([this.pending, Buffer.from(data)]);
+    this.drop();
     const chunks: PcmChunk[] = [];
     while (this.pending.length >= this.bytesPerChunk) {
       const pcm = Buffer.from(this.pending.subarray(0, this.bytesPerChunk));
@@ -388,8 +392,31 @@ export class PcmS16leChunker {
     const evenBytes = this.pending.length - (this.pending.length % 2);
     if (evenBytes === 0) return undefined;
     const pcm = Buffer.from(this.pending.subarray(0, evenBytes));
-    this.pending = Buffer.alloc(0);
+    // A sample split between two reads keeps its first byte for the second, or every sample after it is misread.
+    this.pending = Buffer.from(this.pending.subarray(evenBytes));
     return this.chunk(pcm);
+  }
+
+  /**
+   * Drop every frame before `frame`, at sample precision: those waiting here
+   * now and those still to arrive. The count runs on through them, so the next
+   * chunk starts at `frame`, at its true time.
+   */
+  dropUntil(frame: number): void {
+    this.keepFrom = Math.max(this.keepFrom, frame);
+    this.drop();
+  }
+
+  /** How many of the bytes still to arrive dropUntil drops. */
+  get bytesToDrop(): number {
+    return Math.max(0, (this.keepFrom - this.emittedFrames) * 2 - this.pending.length);
+  }
+
+  private drop(): void {
+    const bytes = Math.min((this.keepFrom - this.emittedFrames) * 2, this.pending.length - this.pending.length % 2);
+    if (bytes <= 0) return;
+    this.pending = Buffer.from(this.pending.subarray(bytes));
+    this.emittedFrames += bytes / 2;
   }
 
   private chunk(pcm: Buffer): PcmChunk {
@@ -403,6 +430,51 @@ export class PcmS16leChunker {
       endFrame: this.emittedFrames,
       pcm,
     });
+  }
+}
+
+/** How far back PcmArrivals looks for the read that came soonest after its audio was heard. */
+export const ARRIVAL_EVIDENCE_MS = 5_000;
+
+/**
+ * Which frames of a live stream were heard before a moment, judged by when its
+ * reads arrived. A read's last frame was heard before the read arrived, and
+ * both helpers keep their streams on the clock, padding any gap with silence,
+ * so the frames after it follow at the sample rate: of a read that brought the
+ * stream to n frames at a, every frame before n + (t − a) × rate was heard
+ * before t. That holds for a read before t or after it, and each read is such
+ * a bound; the best of the last few seconds is the estimate.
+ *
+ * Its error runs one way. It falls short of the true frame by however long that
+ * best read's last frame took to reach this process: the helper's own
+ * buffering and this event loop's delay, tens of milliseconds if the loop was
+ * free at any moment in those seconds, never the backlog a busy loop leaves in
+ * the pipe. That much heard just before t can be kept. It runs past the true
+ * frame only if the stream ran slower than its rate since that read, which the
+ * padding rules out but for the device's own clock: 100 ppm slow over the five
+ * seconds is half a millisecond. Times are Date.now()'s, to the millisecond.
+ */
+export class PcmArrivals {
+  private bytes = 0;
+  /** Recent reads that may still be the best, best first: each one's frames less the frames due by its arrival. */
+  private readonly best: { readonly atUnixMs: number; readonly leadFrames: number }[] = [];
+
+  constructor(readonly sampleRate: number) {}
+
+  /** A read of byteLength bytes arrived at atUnixMs. */
+  note(byteLength: number, atUnixMs = Date.now()): void {
+    this.bytes += byteLength;
+    const leadFrames = Math.floor(this.bytes / 2) - atUnixMs * this.sampleRate / 1_000;
+    // A later read that bounds as far makes an earlier one redundant: it stays in the window longer.
+    while (this.best.length > 0 && this.best.at(-1)!.leadFrames <= leadFrames) this.best.pop();
+    this.best.push({ atUnixMs, leadFrames });
+    while (this.best.length > 1 && this.best[0]!.atUnixMs < atUnixMs - ARRIVAL_EVIDENCE_MS) this.best.shift();
+  }
+
+  /** How many of the stream's first frames were heard before atUnixMs. Asked after the last read, at least every frame read so far. */
+  capturedBefore(atUnixMs: number): number {
+    const best = this.best[0];
+    return best ? Math.max(0, Math.floor(atUnixMs * this.sampleRate / 1_000 + best.leadFrames)) : 0;
   }
 }
 
@@ -817,6 +889,10 @@ function startSystemAudioAttempt(options: StartSystemAudioOptions,
   let requestedStop = false;
   /** Held for a resume: samples are counted, so the clock runs on, but not kept. */
   let paused = false;
+  /** When each read arrived: what a resume finds was heard before it. */
+  const arrivals = new PcmArrivals(LIVE_CAPTURE_SAMPLE_RATE);
+  /** From a resume until audio after it is kept: each read till then may show more was heard before it. */
+  let resumedAtUnixMs: number | undefined;
   let nativeError: Extract<NativeSystemAudioEvent, { type: 'error' }> | undefined;
   let stderr = '';
   const waiting: PcmChunk[] = [];
@@ -894,12 +970,17 @@ function startSystemAudioAttempt(options: StartSystemAudioOptions,
       stall.data();
     }
     try {
+      arrivals.note(data.byteLength, lastOutputAt);
+      if (resumedAtUnixMs !== undefined && !paused) chunker.dropUntil(arrivals.capturedBefore(resumedAtUnixMs));
+      // What goes with the pause is not heard either.
+      const heard = data.subarray(Math.min(data.byteLength, chunker.bytesToDrop));
       const now = Date.now();
-      if (options.onLevel && !paused && now - lastLevelUpdate >= 500 && data.byteLength >= 2) {
+      if (options.onLevel && !paused && now - lastLevelUpdate >= 500 && heard.byteLength >= 2) {
         lastLevelUpdate = now;
-        options.onLevel(pcmS16leSignalLevel(data.subarray(0, data.byteLength - data.byteLength % 2)));
+        options.onLevel(pcmS16leSignalLevel(heard.subarray(0, heard.byteLength - heard.byteLength % 2)));
       }
       for (const chunk of chunker.append(data)) if (!paused) publish(chunk);
+      if (!paused && chunker.bytesToDrop === 0) resumedAtUnixMs = undefined;
     } catch (error) {
       nativeError = {
         type: 'error',
@@ -989,7 +1070,9 @@ function startSystemAudioAttempt(options: StartSystemAudioOptions,
         options.onState({ state: firstBufferAtUnixMs !== undefined ? 'active' : helperReady ? 'ready' : 'starting',
           code: event.code, message: event.message });
       }
-      // paused and resumed answer SYSTEM_AUDIO_PAUSE_SIGNALS; nothing here sends them yet.
+      // paused and resumed answer SYSTEM_AUDIO_PAUSE_SIGNALS; nothing here sends them yet. A helper paused
+      // that way stops its stream, which PcmArrivals assumes runs on: its resume must drop up to the
+      // paused event's outputFrames instead, and a second first-buffer must not move the clock's origin.
     } catch (error) {
       nativeError = {
         type: 'error',
@@ -1047,9 +1130,11 @@ function startSystemAudioAttempt(options: StartSystemAudioOptions,
     },
     resume() {
       if (requestedStop || !paused) return;
-      // What arrived during the pause, still short of a chunk, goes with the pause.
-      chunker.flush();
       paused = false;
+      // Everything heard before now goes with the pause: what has arrived, and
+      // what a busy loop has yet to read, at sample precision (PcmArrivals).
+      resumedAtUnixMs = Date.now();
+      chunker.dropUntil(arrivals.capturedBefore(resumedAtUnixMs));
     },
     stop() {
       if (requestedStop) return;

@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { startMicrophoneCapture } from '../src/live-microphone.ts';
+import { startMicrophoneCapture, type MicrophoneChunk } from '../src/live-microphone.ts';
+import type { PcmSignalLevel } from '../src/live-system-audio.ts';
 
 test('a microphone that produces no PCM releases optional capture startup and exits', async () => {
   const states: Array<{ state: string; code?: string; message?: string }> = [];
@@ -121,6 +122,61 @@ test('microphone sample clock is anchored before delayed stdout delivery', async
   await handle.done;
   expect(firstStart).toBeLessThan(0.1);
   if (path) await Bun.file(path).delete();
+});
+
+test('a microphone that opens during a pause keeps and hears nothing from before the resume, though its first sound arrives after it', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'seashell-microphone-resume-'));
+  const go = join(root, 'go');
+  // It records from its launch, in step with the clock, but sends nothing until told: then all of it at once, and
+  // on in step. What it heard before the moment it is told is loud, and quiet from then on.
+  const helper = join(root, 'mic.ts');
+  writeFileSync(helper, `import { existsSync, readFileSync } from 'fs';
+const origin = Number(process.argv[2]);
+let sent = 0;
+setInterval(() => {
+  if (!existsSync(${JSON.stringify(go)})) return;
+  const quietFrom = Number(readFileSync(${JSON.stringify(go)}, 'utf8'));
+  const due = Math.floor((Date.now() - origin) * 16);
+  if (due <= sent) return;
+  const pcm = Buffer.alloc((due - sent) * 2);
+  for (let frame = sent; frame < due; frame++) pcm.writeInt16LE(origin + frame / 16 < quietFrom ? 20000 : 100, (frame - sent) * 2);
+  process.stdout.write(pcm);
+  sent = due;
+}, 20);`);
+  const startedAt = Date.now();
+  const chunks: MicrophoneChunk[] = [];
+  const levels: PcmSignalLevel[] = [];
+  let launchedAt = 0;
+  const handle = startMicrophoneCapture({
+    sessionStartedAtUnixMs: startedAt, maxRestarts: 0, chunkMilliseconds: 100, minimumChunkMilliseconds: 20,
+    command: process.execPath, commandArgs: [helper, String(launchedAt = Date.now())],
+    onState() {}, onChunk: (chunk) => chunks.push(chunk), onLevel: (level) => levels.push(level),
+  });
+  // When it heard a saved moment: its reader starts the clock a moment after the launch.
+  const heardAt = (chunk: MicrophoneChunk, seconds: number) => startedAt + seconds * 1_000 - (chunk.clock.originUnixMs - launchedAt);
+  try {
+    handle.pause!();
+    await Bun.sleep(300);
+    const resumingAt = Date.now();
+    handle.resume!();
+    const resumedAt = Date.now();
+    writeFileSync(`${go}.partial`, String(resumingAt - 50));
+    renameSync(`${go}.partial`, go);
+    while (chunks.length < 4 && Date.now() < resumedAt + 5_000) await Bun.sleep(20);
+    // Nothing from before the resume: no read came before it, so the first one after it shows where it fell.
+    expect(heardAt(chunks[0]!, chunks[0]!.startSeconds)).toBeGreaterThanOrEqual(resumingAt - 50);
+    expect(chunks.filter((chunk) => chunk.level.peak >= 20_000)).toEqual([]);
+    expect(levels.length).toBeGreaterThan(0);
+    expect(levels.filter((level) => level.peak >= 20_000)).toEqual([]);
+    // And nothing after it is lost.
+    expect(heardAt(chunks[0]!, chunks[0]!.startSeconds)).toBeLessThanOrEqual(resumedAt + 5);
+    expect(chunks.slice(1).filter((chunk, index) => chunk.startSeconds !== chunks[index]!.endSeconds)).toEqual([]);
+  } finally {
+    handle.stop();
+    await handle.done;
+    for (const chunk of chunks) await Bun.file(chunk.path).delete();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('a microphone macOS has not allowed is said once, rechecked for the whole recording, and recorded once allowed', async () => {
