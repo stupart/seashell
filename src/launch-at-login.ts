@@ -65,7 +65,9 @@ function paths(options: LaunchAtLoginOptions = {}) {
   const environment = options.environment ?? process.env;
   // A package manager's opt path survives replacement of a versioned Cellar.
   const root = resolve(options.projectRoot ?? environment.SEASHELL_PACKAGE_ROOT ?? PROJECT_ROOT);
-  const launchAgentsDir = resolve(options.launchAgentsDir ?? join(homedir(), 'Library', 'LaunchAgents'));
+  // SEASHELL_LAUNCH_AGENTS_DIR moves it; tests always do, so the recorder on the Mac running them never counts.
+  const launchAgentsDir = resolve(options.launchAgentsDir ?? (environment.SEASHELL_LAUNCH_AGENTS_DIR?.trim() ||
+    join(homedir(), 'Library', 'LaunchAgents')));
   const support = join(homedir(), 'Library', 'Application Support', 'Sea Shell');
   return {
     root,
@@ -142,6 +144,11 @@ function loaded(options: LaunchAtLoginOptions = {}): boolean {
     `${launchDomain(options)}/${SEASHELL_LAUNCH_AGENT_LABEL}`,
   ], { stdio: 'ignore' });
   return result.status === 0;
+}
+
+/** Whether the background recorder is installed to start at login: its plist is there, loaded or not. */
+export function meetingLaunchAgentInstalled(options: LaunchAtLoginOptions = {}): boolean {
+  return existsSync(paths(options).plistPath);
 }
 
 export function meetingLaunchAtLoginStatus(
