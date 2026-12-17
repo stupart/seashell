@@ -11,6 +11,7 @@ import {
   hasAudiblePcmSignal,
   LIVE_CAPTURE_CHUNK_MILLISECONDS,
   LIVE_CAPTURE_SAMPLE_RATE,
+  PcmArrivals,
   PcmS16leChunker,
   pcmS16leSignalLevel,
   writeLivePcmChunk,
@@ -237,6 +238,10 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
   let requestedStop = false;
   /** Held for a resume: samples are counted, so the clock runs on, but not kept. */
   let paused = false;
+  /** When each read arrived: what a resume finds was heard before it. */
+  const arrivals = new PcmArrivals(LIVE_CAPTURE_SAMPLE_RATE);
+  /** From a resume until audio after it is kept: each read till then may show more was heard before it. */
+  let resumedAtUnixMs: number | undefined;
   let lastLevelUpdate = 0;
   /** What arrived since the last level: its loudest sample and energy. */
   let heardPeak = 0, heardSquares = 0, heardSamples = 0;
@@ -367,15 +372,19 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
       options.onOpened?.(Object.freeze({ reason: attempt === 1 ? 'start' as const : 'restart' as const,
         missing: Object.freeze(['deviceId', 'transport', 'sampleRate', 'bufferFrames'] as const) }));
     }
+    arrivals.note(data.byteLength, lastOutputAt);
+    if (resumedAtUnixMs !== undefined && !paused) chunker.dropUntil(arrivals.capturedBefore(resumedAtUnixMs));
     if (options.onLevel) {
-      // Every sample counts toward the next level, so nothing between two levels goes unseen.
+      // Every sample counts toward the next level, so nothing between two levels goes unseen,
+      // and nothing that goes with the pause is heard.
+      const unheard = paused ? data.byteLength : Math.min(data.byteLength, chunker.bytesToDrop);
       let offset = 0;
       if (splitByte !== undefined && data.byteLength > 0) {
-        if (!paused) hear((((data[0]! << 8) | splitByte) << 16) >> 16);
+        if (unheard === 0) hear((((data[0]! << 8) | splitByte) << 16) >> 16);
         offset = 1;
       }
-      if (paused) offset += (data.byteLength - offset) & ~1;
-      else for (; offset + 1 < data.byteLength; offset += 2) hear(data.readInt16LE(offset));
+      if (unheard > offset) offset += (unheard - offset) & ~1;
+      for (; offset + 1 < data.byteLength; offset += 2) hear(data.readInt16LE(offset));
       splitByte = offset < data.byteLength ? data[offset] : undefined;
       const now = Date.now();
       if (!paused && now - lastLevelUpdate >= 500 && heardSamples > 0) {
@@ -389,6 +398,7 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
       }
     }
     for (const chunk of chunker.append(data)) if (!paused) publish(chunk);
+    if (!paused && chunker.bytesToDrop === 0) resumedAtUnixMs = undefined;
   });
   child.on('error', (error) => { failure = error.message; failureReason = 'spawn-error'; });
   onChildSettled(child, (code, signal) => {
@@ -433,9 +443,11 @@ function startMicrophoneAttempt(options: StartMicrophoneOptions, attempt: number
     },
     resume() {
       if (requestedStop || !paused) return;
-      // What arrived during the pause, still short of a chunk, goes with the pause.
-      chunker.flush();
       paused = false;
+      // Everything heard before now goes with the pause: what has arrived, and
+      // what a busy loop has yet to read, at sample precision (PcmArrivals).
+      resumedAtUnixMs = Date.now();
+      chunker.dropUntil(arrivals.capturedBefore(resumedAtUnixMs));
       heardPeak = 0; heardSquares = 0; heardSamples = 0;
     },
     stop() {
