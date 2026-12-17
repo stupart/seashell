@@ -120,13 +120,19 @@ if [ ! -x "$SPEAKERS_BINARY" ] || \
             perl -0pi -e 's/\.(?:binaryTarget|target|trait)\(\s*name:\s*"NemoTextProcessing"(?:[^()]++|(\((?:[^()]++|(?1))*+\)))*+\),?//g; s/(\.default\(enabledTraits: \[)"NemoTextProcessing",\s*/$1/g' "$manifest"
         done
     fi
-    if swift build -c release --disable-sandbox --package-path "$SPEAKERS_PACKAGE" \
+    # Xcode's own compilers, never a build environment's wrappers: rc41 shipped without speaker separation because
+    # Homebrew's (superenv) compiler wrapper broke FluidAudio's C++ target, which builds with Xcode's clang.
+    SPEAKERS_PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/Homebrew/shims' | paste -sd: -)"
+    if env PATH="$SPEAKERS_PATH" CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)" \
+        swift build -c release --disable-sandbox --package-path "$SPEAKERS_PACKAGE" \
         --scratch-path native/.build-speakers >"$BUILD_DIR/speakers.log" 2>&1; then
         cp native/.build-speakers/release/SeashellSpeakers "$BUILD_DIR/seashell-speakers"
         codesign --force --sign - --identifier com.humain.seashell.speakers "$BUILD_DIR/seashell-speakers" 2>/dev/null
         mv -f "$BUILD_DIR/seashell-speakers" "$SPEAKERS_BINARY"
     else
         echo "Native speaker separation was not built (Swift 6.2+ and FluidAudio are needed):" >&2
-        tail -5 "$BUILD_DIR/speakers.log" >&2
+        # The compiler's own errors first: the last lines alone said only "Build failed".
+        grep -m 8 -E '(error|fatal error):' "$BUILD_DIR/speakers.log" | grep -v 'error: Build failed' >&2
+        tail -3 "$BUILD_DIR/speakers.log" >&2
     fi
 fi
