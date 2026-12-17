@@ -41,9 +41,11 @@ import { videoMapIn, type MeetingVideoMap } from './video-meeting.ts';
 
 /** A voice heard for less than this says too little to find alone on the screen. */
 export const SCREEN_VOICE_SECONDS = 20;
-/** Moments read per voice: three of four can outvote a frame that caught the highlight late. */
-export const MOMENTS_PER_VOICE = 4;
-/** Nobody else, you included, is heard this close before or after a moment: Meet's ring is never still on, or already on, someone else. */
+/** Moments read per voice: enough that a frame or two with the call out of sight, or nobody marked, still leaves a vote. */
+export const MOMENTS_PER_VOICE = 6;
+/** No other remote voice is heard this close before or after a moment: Meet's ring is never still on, or already on,
+ * someone else. Your microphone does not count: it also hears them through your speakers, and so overlapped half of
+ * their talking on a real call, leaving them no moment alone. A frame where your own tile is marked is set aside instead. */
 export const SOLO_MARGIN_SECONDS = 1.5;
 /** A voice's stretch alone is this long at least... */
 export const SOLO_STRETCH_SECONDS = 5;
@@ -51,7 +53,10 @@ export const SOLO_STRETCH_SECONDS = 5;
 export const RING_SETTLE_SECONDS = 2;
 /** A voice's moments are at least this far apart, so two frames are two readings, not one twice. */
 export const MOMENT_SPACING_SECONDS = 20;
-/** Frames in one request, whatever the call: four each for its six most talkative voices, three of Humain's calls. */
+/** A second read, for a voice its first frames left unnamed, keeps this far from them: a frame with the call out of
+ * sight, or nobody marked, says nothing about the frames either side of it. */
+export const REREAD_SPACING_SECONDS = 8;
+/** Frames in one request, whatever the call: six each for its four most talkative voices, three of Humain's calls. */
 export const MAX_FRAMES = 24;
 /** Frames are no wider than this: a tile's name still reads, and a frame stays small. */
 export const FRAME_MAX_WIDTH = 1_600;
@@ -136,7 +141,7 @@ export function soloStretches(transcript: readonly TranscriptSegment[], speakerI
     if (last && line.start - last.end <= JOIN_GAP_SECONDS) last.end = Math.max(last.end, line.end);
     else stretches.push({ start: line.start, end: line.end });
   }
-  const others = transcript.filter((segment) => segment.speaker !== speakerId)
+  const others = transcript.filter((segment) => segment.speaker !== speakerId && segment.speaker !== 'LOCAL')
     .map((segment) => ({ start: segment.start - SOLO_MARGIN_SECONDS, end: segment.end + SOLO_MARGIN_SECONDS }));
   return without(stretches, others).filter((stretch) => stretch.end - stretch.start >= SOLO_STRETCH_SECONDS);
 }
@@ -152,19 +157,24 @@ export function soloStretches(transcript: readonly TranscriptSegment[], speakerI
  */
 export function voiceMoments(
   transcript: readonly TranscriptSegment[], speakerId: string, video: Pick<MeetingVideoMap, 'segments'>, limit = MOMENTS_PER_VOICE,
+  read: readonly number[] = [],
 ): ScreenMoment[] {
   const offered: ScreenMoment[] = [];
   for (const stretch of soloStretches(transcript, speakerId)) {
     const length = stretch.end - stretch.start;
-    for (let at = stretch.start + Math.max(RING_SETTLE_SECONDS, Math.min(3, length / 2)); at <= stretch.end - 1; at += MOMENT_SPACING_SECONDS) {
+    for (let at = stretch.start + Math.max(RING_SETTLE_SECONDS, Math.min(3, length / 2)); at <= stretch.end - 1;
+      at += read.length ? REREAD_SPACING_SECONDS : MOMENT_SPACING_SECONDS) {
       const movie = movieTimeAt(video, at);
-      if (movie) offered.push({ speakerId, atSeconds: rounded(at), movie, stretchSeconds: rounded(length) });
+      if (movie && read.every((earlier) => Math.abs(earlier - at) >= REREAD_SPACING_SECONDS)) {
+        offered.push({ speakerId, atSeconds: rounded(at), movie, stretchSeconds: rounded(length) });
+      }
     }
   }
   const end = Math.max(0, ...transcript.map((segment) => segment.end));
   const chosen: ScreenMoment[] = [];
+  const spacing = read.length ? REREAD_SPACING_SECONDS : MOMENT_SPACING_SECONDS;
   const clear = (moment: ScreenMoment) => !chosen.includes(moment) &&
-    chosen.every((other) => Math.abs(other.atSeconds - moment.atSeconds) >= MOMENT_SPACING_SECONDS);
+    chosen.every((other) => Math.abs(other.atSeconds - moment.atSeconds) >= spacing);
   for (let part = 0; part < limit; part += 1) {
     const [from, to] = [end * part / limit, end * (part + 1) / limit];
     const best = offered.filter((moment) => moment.atSeconds >= from && (moment.atSeconds < to || part === limit - 1) && clear(moment))
@@ -377,6 +387,8 @@ export interface ScreenVoiceVote {
   setAside: { noCall: number; nobody: number; you: number; bot: number; unsure: number };
   /** The name to suggest. */
   name?: string;
+  /** The name is the only other person on screen, in a call with one other voice: Meet marks nobody then. */
+  alone?: boolean;
   /** Why there is none, in words. */
   why?: string;
 }
@@ -401,8 +413,10 @@ export function voteScreenNames(
   const candidates = context.candidates ?? [];
   // "Dana" on a tile is the invite's Dana Whitfield, when the invite has only one Dana; the same for a fuller name on the call.
   const canonical = (name: string, participants: readonly string[]): string => {
+    // The fuller of the two: a tile's "Ben Riazy" over an invite's "Ben" read off an address, and an invite's
+    // "Dana Whitfield" over a tile's "Dana".
     const invited = candidates.filter((candidate) => namesAgree(candidate, name));
-    if (invited.length === 1) return invited[0]!;
+    if (invited.length === 1) return nameKey(invited[0]!).length >= nameKey(name).length ? invited[0]! : name;
     const fuller = [...new Set(participants.flatMap((raw) => tileName(raw) ?? []))]
       .filter((other) => namesAgree(other, name) && nameKey(other).length > nameKey(name).length);
     return fuller.length === 1 ? fuller[0]! : name;
@@ -439,6 +453,23 @@ export function voteScreenNames(
     const read = names.reduce((sum, entry) => sum + entry.frames, 0);
     const vote = { speakerId, frames: own.length, read, names: names.map((entry) => ({ ...entry })), setAside, counts };
     const [best] = names;
+    // A call with one other person: Meet marks nobody, but the one name on screen that is not you or a notetaker is the
+    // voice, when at least two frames show it and no frame shows anyone else.
+    if (!best && voices.length === 1) {
+      const shown = own.flatMap((frame) => {
+        const reading = byId.get(frame.id);
+        if (!reading?.callVisible || reading.confidence === 'low') return [];
+        return [[...new Set(reading.participants.flatMap((raw) => tileName(raw) ?? [])
+          .filter((name) => nameKey(name) !== 'you' && !owner.some((you) => namesAgree(you, name)) && !botName(name)))]
+          .map((name) => canonical(name, reading.participants))];
+      });
+      const single = shown.filter((others) => others.length === 1).map(([name]) => name!);
+      const name = single[0];
+      if (name && single.length >= MIN_AGREEING_FRAMES && shown.every((others) => others.length <= 1) &&
+          single.every((other) => nameKey(other) === nameKey(name)) && !(context.taken ?? []).some((other) => namesAgree(other, name))) {
+        return { ...vote, read: single.length, names: [{ name, frames: single.length }], name, alone: true };
+      }
+    }
     if (!best) return { ...vote, why: 'no frame showed anyone else speaking' };
     if (best.frames < MIN_AGREEING_FRAMES) return { ...vote, why: names.length > 1 ? 'no name was in two frames' : `only one frame showed ${best.name}` };
     if (best.frames * AGREEING_SHARE.denominator < read * AGREEING_SHARE.numerator) {
@@ -612,7 +643,9 @@ export async function nameSpeakersFromScreen(libraryDir: string, transcriptId: s
         : read ? 'its frames could not be taken' : 'not read' },
     label: speaker.label, seconds: rounded(seconds, 1),
   }));
-  const listed = (taken: readonly ScreenFrame[] = []) => moments.map((moment) => {
+  // The moments first chosen, then any a second read added.
+  const listed = (taken: readonly ScreenFrame[] = []) => [...moments,
+    ...taken.map((frame) => frame.moment).filter((moment) => !moments.includes(moment))].map((moment) => {
     const frame = taken.find((candidate) => candidate.moment === moment);
     return { ...(frame ? { id: frame.id } : {}), speakerId: moment.speakerId, atSeconds: moment.atSeconds, movie: moment.movie };
   });
@@ -628,20 +661,27 @@ export async function nameSpeakersFromScreen(libraryDir: string, transcriptId: s
     ...(options.attendees ? { attendees: options.attendees } : {}), ...(options.owner ? { owner: options.owner } : {}),
   });
 
+  const taken = record.speakers.filter((speaker) => !anonymousSpeakerLabel(speaker) && !['LOCAL', 'SYSTEM'].includes(speaker.id))
+    .map((speaker) => speaker.label);
   const endManagedSession = beginManagedProcessSession();
   const scratch = mkdtempSync(join(tmpdir(), 'seashell-screen-'));
   const stopTrackingScratch = trackTempDirectory(scratch);
-  let readings: ScreenReading[];
-  let frames: ScreenFrame[];
-  try {
-    options.onStatus?.(`Taking ${moments.length} frames from the video…`);
-    frames = await (options.extract ?? extractScreenFrames)(moments, scratch, { gate: options.gate ?? heavyWork });
+  const frames: ScreenFrame[] = [];
+  const readings: ScreenReading[] = [];
+  /** Takes frames at these moments, under ids with this letter, and has Humain read them; false when the meeting went private meanwhile. */
+  const read = async (chosen: readonly ScreenMoment[], letter: string): Promise<boolean> => {
+    const directory_ = mkdtempSync(join(scratch, `${letter}-`));
+    options.onStatus?.(`Taking ${chosen.length} frames from the video…`);
+    const batch = (await (options.extract ?? extractScreenFrames)(chosen, directory_, { gate: options.gate ?? heavyWork }))
+      .map((frame) => ({ ...frame, id: `${letter}${frame.id.replace(/^\D+/u, '')}` }));
+    frames.push(...batch);
     result.frames = listed(frames);
     // Taking frames can wait out a call: a meeting made private meanwhile is not sent.
-    if (meetingIsPrivateAt(directory)) return skip('AI is off for this meeting');
-    // Each frame's bytes are in the key: Humain hashes them again on a replay, so the same key means the same frames.
+    if (meetingIsPrivateAt(directory)) return false;
+    // Each frame's bytes and path are in the key: Humain hashes the frames again on a replay and holds a key to one
+    // request, and a frame's path is new every run, so the same key means the same frames, in the same files.
     const idempotencyKey = stableKey([record.id, 'screen-speakers',
-      frames.map((frame) => [frame.id, frame.moment.atSeconds, basename(frame.moment.movie.file), frame.moment.movie.atSeconds,
+      batch.map((frame) => [frame.id, frame.path, frame.moment.atSeconds, basename(frame.moment.movie.file), frame.moment.movie.atSeconds,
         createHash('sha256').update(readFileSync(frame.path)).digest('hex')]),
       route, people.owner[0] ?? null, people.candidates]);
     const storeDir = join(directory, '.humain');
@@ -649,20 +689,33 @@ export async function nameSpeakersFromScreen(libraryDir: string, transcriptId: s
       runSafeId(`meeting-${record.id}-screen-speakers`, idempotencyKey), idempotencyKey);
     options.onStatus?.('Reading names from the screen…');
     const run = await (options.runner ?? runHumainMeeting)('screen-speakers', screenSpeakersRequest({
-      meetingId: artifact?.meetingId ?? record.id, route: route!, frames,
+      meetingId: artifact?.meetingId ?? record.id, route: route!, frames: batch,
       ...(people.owner[0] ? { owner: people.owner[0] } : {}), candidates: people.candidates, idempotencyKey: attemptKey,
     }), { storeDir, runId, timeoutMs: SCREEN_TIMEOUT_MS, ...(options.onStatus ? { onStatus: options.onStatus } : {}) });
     result.sent = true;
-    readings = parseScreenReadings(run.output, new Set(frames.map((frame) => frame.id)));
+    readings.push(...parseScreenReadings(run.output, new Set(batch.map((frame) => frame.id))));
+    return true;
+  };
+  const vote = () => voteScreenNames(frames, readings, { owner: people.owner, candidates: people.candidates, taken });
+  let votes: ScreenVoiceVote[];
+  try {
+    if (!await read(moments, 'f')) return skip('AI is off for this meeting');
+    votes = vote();
+    // A voice its frames left unnamed, most often with the call out of sight or nobody marked, is read once more at
+    // moments between those, and every frame then votes together.
+    const again = votes.filter((entry) => !entry.name).flatMap((entry) => voiceMoments(record.transcript, entry.speakerId, video,
+      MOMENTS_PER_VOICE, frames.filter((frame) => frame.moment.speakerId === entry.speakerId).map((frame) => frame.moment.atSeconds)))
+      .slice(0, MAX_FRAMES);
+    if (again.length) {
+      if (!await read(again, 'g')) return skip('AI is off for this meeting');
+      votes = vote();
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
     stopTrackingScratch();
     endManagedSession();
   }
 
-  const taken = record.speakers.filter((speaker) => !anonymousSpeakerLabel(speaker) && !['LOCAL', 'SYSTEM'].includes(speaker.id))
-    .map((speaker) => speaker.label);
-  const votes = voteScreenNames(frames, readings, { owner: people.owner, candidates: people.candidates, taken });
   result.voices = describe(votes, true);
   const names = new Map(votes.flatMap((vote) => vote.name ? [[vote.speakerId, { name: vote.name, frames: vote.names[0]!.frames, of: vote.read }] as const] : []));
   if (options.dryRun) {
@@ -712,7 +765,8 @@ export function renderScreenNames(results: readonly ScreenNamesResult[], options
       const counts = voice.names.map((entry) => `${entry.name} ${entry.frames}`).join(', ');
       const aside = (Object.keys(setAsideWords) as Array<keyof typeof setAsideWords>).flatMap((key) => voice.setAside[key]
         ? [`${voice.setAside[key]} ${setAsideWords[key][voice.setAside[key] === 1 ? 0 : 1]}`] : []).join(', ');
-      const votes = [counts && `read as ${counts}`, aside].filter(Boolean).join('; ');
+      const votes = [counts && (voice.alone ? `the only other person on screen in ${voice.read} frames` : `read as ${counts}`), aside]
+        .filter(Boolean).join('; ');
       const to = named.get(voice.speakerId);
       lines.push(`  ${speakerDisplayName(voice.speakerId, voice.label)} ${to ? `→ ${to}` : `· no name, ${voice.why ?? 'not suggested'}`}${votes ? ` (${votes})` : ''}`);
     }

@@ -5,7 +5,7 @@ import { dirname, join } from 'path';
 import { createMeetingArtifact, loadMeetingArtifact, saveMeetingArtifact } from '../src/meeting-artifact.ts';
 import { meetingEvidence } from '../src/meeting-evidence.ts';
 import {
-  applyScreenSuggestions, botName, MAX_FRAMES, meetingPeople, movieTimeAt, nameSpeakersFromScreen, parseScreenReadings, pickScreenMoments,
+  applyScreenSuggestions, botName, MAX_FRAMES, REREAD_SPACING_SECONDS, meetingPeople, movieTimeAt, nameSpeakersFromScreen, parseScreenReadings, pickScreenMoments,
   renderScreenNames, screenSpeakersRequest, soloStretches, tileName, voiceMoments, voteScreenNames,
   type ScreenFrame, type ScreenMoment, type ScreenNamesOptions, type ScreenReading,
 } from '../src/screen-speakers.ts';
@@ -40,7 +40,7 @@ function turns(order: readonly string[], rounds: number, seconds = 20, gap = 2):
 const movie = (startOffsetSeconds: number, durationSeconds?: number, file = '/videos/call.mov') =>
   ({ segments: [{ file, startOffsetSeconds, ...(durationSeconds === undefined ? {} : { durationSeconds }) }] });
 
-test('a voice is read only where it talked alone: nobody else, you included, within a second and a half', () => {
+test('a voice is read only where it talked alone: no other remote voice within a second and a half, your mic aside', () => {
   const transcript = [
     line(0, 12, 'REMOTE_SPEAKER_00'),
     line(12.5, 14, 'LOCAL', 'Mm.'),
@@ -52,8 +52,8 @@ test('a voice is read only where it talked alone: nobody else, you included, wit
     line(63.5, 66, 'REMOTE_SPEAKER_00'),
   ];
   expect(soloStretches(transcript, 'REMOTE_SPEAKER_00')).toEqual([
-    // You said "Mm." at 12.5: the stretch ends 1.5 s before.
-    { start: 0, end: 11 },
+    // You said "Mm." at 12.5: your mic also hears them through your speakers, so it does not end a stretch.
+    { start: 0, end: 12 },
     // Speaker 2 starts at 31: it ends 1.5 s before that.
     { start: 16, end: 29.5 },
     // 50–53 is too short to read.
@@ -91,9 +91,9 @@ test('a moment comes at least two seconds into a stretch alone, inside the video
   for (const moment of moments) expect(moment.speakerId).toBe('REMOTE_SPEAKER_00');
 });
 
-test("a long monologue gives one moment from each quarter of the call, and moments are never 20 s apart or closer", () => {
+test("a long monologue gives one moment from each sixth of the call, and moments are never 20 s apart or closer", () => {
   expect(voiceMoments([line(0, 400, 'REMOTE_SPEAKER_00')], 'REMOTE_SPEAKER_00', movie(0)).map((moment) => moment.atSeconds))
-    .toEqual([3, 103, 203, 303]);
+    .toEqual([3, 83, 143, 203, 283, 343]);
   // Two stretches 17 s apart are one reading, not two.
   const close = [line(10, 20, 'REMOTE_SPEAKER_00'), line(21.5, 25.5, 'REMOTE_SPEAKER_01'), line(27, 37, 'REMOTE_SPEAKER_00')];
   expect(voiceMoments(close, 'REMOTE_SPEAKER_00', movie(0)).map((moment) => moment.atSeconds)).toEqual([13]);
@@ -123,7 +123,7 @@ test('only unnamed separated voices that said enough are read, never you, comput
   expect(moments.map((moment) => moment.atSeconds)).toEqual(moments.map((moment) => moment.atSeconds).toSorted((a, b) => a - b));
 });
 
-test('one request carries at most 24 frames, four each for the most talkative voices', () => {
+test('one request carries at most 24 frames, six each for the most talkative voices', () => {
   const voices = Array.from({ length: 10 }, (_, index) => `REMOTE_SPEAKER_${String(index).padStart(2, '0')}`);
   // The last voice says least.
   const transcript = turns(voices, 6).filter((segment) => segment.speaker !== voices[9] || segment.start < 1_000);
@@ -132,8 +132,8 @@ test('one request carries at most 24 frames, four each for the most talkative vo
   expect(moments).toHaveLength(MAX_FRAMES);
   const per = new Map<string, number>();
   for (const moment of moments) per.set(moment.speakerId, (per.get(moment.speakerId) ?? 0) + 1);
-  expect([...per.values()].every((count) => count === 4)).toBe(true);
-  expect(per.size).toBe(6);
+  expect([...per.values()].every((count) => count === 6)).toBe(true);
+  expect(per.size).toBe(4);
   expect(per.has(voices[9]!)).toBe(false);
 });
 
@@ -357,7 +357,7 @@ test('names from the screen go on as suggestions, and the notes, their evidence 
   expect(call!.storeDir).toBe(join(directory, '.humain'));
   expect(call!.request).toMatchObject({ action: 'screen-speakers', meetingId: 'kickoff', backend: 'claude-code',
     owner: { name: 'Alex Example' }, candidates: ['Dana Whitfield', 'Priya Raman'] });
-  expect(call!.request.frames).toHaveLength(8);
+  expect(call!.request.frames).toHaveLength(12);
   expect(Object.keys(call!.request).sort()).toEqual(['action', 'backend', 'candidates', 'frames', 'idempotencyKey', 'meetingId', 'owner']);
   // The frames are gone.
   expect(existsSync(fake.scratch())).toBe(false);
@@ -365,8 +365,8 @@ test('names from the screen go on as suggestions, and the notes, their evidence 
   const after = findTranscriptRecord(library, 'kickoff').record;
   expect(after.speakers).toEqual([
     { id: 'LOCAL', label: 'Microphone' },
-    { id: 'REMOTE_SPEAKER_00', label: 'Dana Whitfield', suggestion: { source: 'screen', previous: 'Remote speaker 1', frames: 4, of: 4 } },
-    { id: 'REMOTE_SPEAKER_01', label: 'Priya Raman', suggestion: { source: 'screen', previous: 'Remote speaker 2', frames: 4, of: 4 } },
+    { id: 'REMOTE_SPEAKER_00', label: 'Dana Whitfield', suggestion: { source: 'screen', previous: 'Remote speaker 1', frames: 6, of: 6 } },
+    { id: 'REMOTE_SPEAKER_01', label: 'Priya Raman', suggestion: { source: 'screen', previous: 'Remote speaker 2', frames: 6, of: 6 } },
   ]);
   // Not a word or a time changes.
   const lines = (segments: TranscriptSegment[]) => segments.map(({ id, start, end, text, speaker }) => ({ id, start, end, text, speaker }));
@@ -441,6 +441,43 @@ test('with names from the screen off, nothing is taken or sent', async () => {
   expect(findTranscriptRecord(library, 'kickoff').record.speakers).toEqual(before.speakers);
 });
 
+test('a voice its first frames left unnamed is read again between them, and every frame votes together', async () => {
+  savedCall();
+  // Speaker 1's first six frames catch the call out of sight; the second read sees Dana.
+  const fake = fakes({ REMOTE_SPEAKER_00: [null, null, null, null, null, null, 'Dana', 'Dana', 'Dana', 'Dana', 'Dana', 'Dana'],
+    REMOTE_SPEAKER_01: ['Priya Raman'] });
+  const result = await run({ dryRun: true }, fake);
+  expect(fake.calls).toHaveLength(2);
+  const first = new Set(fake.calls[0]!.request.frames.map((frame: { atSeconds: number }) => frame.atSeconds));
+  const again = fake.calls[1]!.request.frames as Array<{ id: string; atSeconds: number }>;
+  // Only the voice still unnamed is read again, at moments clear of its first ones, under ids of their own.
+  expect(again.length).toBeGreaterThanOrEqual(2);
+  expect(again.every((frame) => frame.id.startsWith('g') && !first.has(frame.atSeconds))).toBe(true);
+  for (const frame of again) for (const earlier of first) expect(Math.abs(frame.atSeconds - (earlier as number))).toBeGreaterThanOrEqual(REREAD_SPACING_SECONDS);
+  expect(result.named.map((entry) => [entry.from, entry.to])).toEqual([['Remote speaker 1', 'Dana Whitfield'], ['Remote speaker 2', 'Priya Raman']]);
+  // A voice named by its first frames is not read again.
+  const named = fakes();
+  await run({ dryRun: true }, named);
+  expect(named.calls).toHaveLength(1);
+});
+
+test('in a call with one other voice, the only other person on screen is that voice, though Meet marks nobody', () => {
+  const frames = ['f1', 'f2', 'f3', 'f4'].map((id) => frame(id, 'REMOTE_SPEAKER_00'));
+  const shown = (id: string, participants: string[], extra: Partial<ScreenReading> = {}): ScreenReading =>
+    ({ id, callVisible: true, speaking: null, participants, confidence: 'high', ...extra });
+  const owner = ['Alex Example'];
+  const oneOnOne = [shown('f1', ['Dana Whitfield', 'You']), shown('f2', ['Dana Whitfield', 'Alex Example', "Dana's Fireflies Notetaker"]),
+    shown('f3', ['You']), shown('f4', [], { callVisible: false })];
+  expect(voteScreenNames(frames, oneOnOne, { owner })).toEqual([expect.objectContaining({ speakerId: 'REMOTE_SPEAKER_00', name: 'Dana Whitfield', alone: true })]);
+  // Once is not enough.
+  expect(voteScreenNames(frames, oneOnOne.slice(1), { owner })[0]!.name).toBeUndefined();
+  // A frame with anyone else on screen means it is no call of two.
+  expect(voteScreenNames(frames, [...oneOnOne.slice(0, 3), shown('f4', ['Dana Whitfield', 'Priya Raman'])], { owner })[0]!.name).toBeUndefined();
+  // Nor when two voices are heard.
+  const two = [...frames.slice(0, 2), frame('f3', 'REMOTE_SPEAKER_01'), frame('f4', 'REMOTE_SPEAKER_01')];
+  expect(voteScreenNames(two, oneOnOne, { owner }).every((vote) => !vote.name)).toBe(true);
+});
+
 test('a dry run says what it would suggest and changes nothing; with no AI it only lists the frames', async () => {
   const { record: before } = savedCall();
   const fake = fakes({ REMOTE_SPEAKER_00: ['Dana', 'Dana', 'Dana', 'Priya Raman'], REMOTE_SPEAKER_01: ['Priya Raman', null, 'Dana', 'Sam'] });
@@ -448,19 +485,20 @@ test('a dry run says what it would suggest and changes nothing; with no AI it on
   expect(dry.named).toEqual([{ speakerId: 'REMOTE_SPEAKER_00', from: 'Remote speaker 1', to: 'Dana Whitfield' }]);
   expect(dry.voices.map((voice) => [voice.label, voice.name, voice.why])).toEqual([
     ['Remote speaker 1', 'Dana Whitfield', undefined],
-    ['Remote speaker 2', undefined, 'no name was in two frames'],
+    // Read twice, its frames still split.
+    ['Remote speaker 2', undefined, 'Dana Whitfield in 3 of 9 frames, under two thirds'],
   ]);
   expect(findTranscriptRecord(library, 'kickoff').record.speakers).toEqual(before.speakers);
   const said = renderScreenNames([dry], { dryRun: true });
-  expect(said).toContain('Speaker 1 → Dana Whitfield (read as Dana Whitfield 3, Priya Raman 1)');
-  expect(said).toContain('Speaker 2 · no name, no name was in two frames (read as Dana Whitfield 1, Priya Raman 1, Sam 1; 1 showed nobody speaking)');
+  expect(said).toContain('Speaker 1 → Dana Whitfield (read as Dana Whitfield 5, Priya Raman 1)');
+  expect(said).toContain('Speaker 2 · no name, Dana Whitfield in 3 of 9 frames, under two thirds');
   expect(said).toContain('Dry run: nothing changed. 1 name would be suggested.');
 
   const listing = fakes();
   const listed = await run({ dryRun: true, noAi: true, config: {} }, listing);
   expect(listing.taken()).toBe(0);
   expect(listing.calls).toHaveLength(0);
-  expect(listed.frames).toHaveLength(8);
+  expect(listed.frames).toHaveLength(12);
   expect(listed.frames[0]).toEqual({ speakerId: 'REMOTE_SPEAKER_00', atSeconds: 25,
     movie: { file: expect.stringContaining('segment-1.mov'), atSeconds: 9 } });
   expect(renderScreenNames([listed], { dryRun: true, noAi: true })).toContain('Nothing was taken or sent.');
