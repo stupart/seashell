@@ -32,3 +32,21 @@ process.env.SEASHELL_RECORDING_STATE_PATH ||= join(scratch, 'recording-state.jso
 // A window that reopens to give back memory notes it in a log beside the recorder's. A test's never goes there.
 process.env.SEASHELL_WINDOW_LOG ||= join(scratch, 'window.jsonl');
 process.env.SEASHELL_LAUNCH_AGENTS_DIR ||= join(scratch, 'LaunchAgents');
+
+// Bun.spawn and spawnSync given no env hand the child the environment bun started with, not process.env as this file
+// leaves it, so every fixture a test spawned ran without the isolation above: the real runtime folder, recording state
+// and launch agents. A spawn that names no env of its own now gets process.env.
+const inherit = <T extends unknown[]>(args: T): T => {
+  if (Array.isArray(args[0])) {
+    const [command, options] = args as unknown as [string[], Record<string, unknown> | undefined];
+    return [command, { ...options, env: options?.env ?? { ...process.env } }] as unknown as T;
+  }
+  const [options] = args as unknown as [Record<string, unknown>];
+  return [{ ...options, env: options.env ?? { ...process.env } }] as unknown as T;
+};
+const spawn = Bun.spawn;
+const spawnSync = Bun.spawnSync;
+Object.assign(Bun, {
+  spawn: (...args: Parameters<typeof Bun.spawn>) => spawn(...inherit(args)),
+  spawnSync: (...args: Parameters<typeof Bun.spawnSync>) => spawnSync(...inherit(args)),
+});
