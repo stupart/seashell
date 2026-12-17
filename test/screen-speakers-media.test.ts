@@ -92,7 +92,7 @@ test.skipIf(!hasFfmpeg)('a saved meeting with video sends real frames, then dele
   const runner: ScreenNamesOptions['runner'] = async (_action, request: any) => {
     for (const frame of request.frames) sent.push({ path: frame.path, jpeg: readFileSync(frame.path).subarray(0, 2).equals(Buffer.from([0xff, 0xd8])) });
     return { runId: 'r', compiledRunId: 'r', status: 'succeeded', receipt: {},
-      output: { frames: request.frames.map((frame: { id: string }) => ({ id: frame.id, callVisible: true, speaking: 'Dana Whitfield', participants: [], confidence: 0.9 })) } };
+      output: { frames: request.frames.map((frame: { id: string }) => ({ id: frame.id, callVisible: true, speaking: 'Dana Whitfield', participants: [], confidence: 'high' })) } };
   };
   const result = await nameSpeakersFromScreen(library, 'pattern-call', { config: { meeting: { routes: { reconciliation: { backend: 'claude-code', model: 'sonnet' } } } },
     owner: ['Alex Example'], runner, gate: new HeavyWorkGate() });

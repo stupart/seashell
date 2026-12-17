@@ -27,7 +27,7 @@ const tiles: ScreenNamesOptions['runner'] = async (_action, request: any) => {
   const frames = request.frames.map((frame: { id: string; atSeconds: number }) => {
     const speaker = transcript.find((segment) => segment.start <= frame.atSeconds && frame.atSeconds <= segment.end)!.speaker;
     return { id: frame.id, callVisible: true, speaking: speaker === 'REMOTE_SPEAKER_00' ? 'Dana Whitfield' : 'Priya Raman',
-      participants: ['Dana Whitfield', 'Priya Raman', 'You'], confidence: 0.9 };
+      participants: ['Dana Whitfield', 'Priya Raman', 'You'], confidence: 'high' };
   });
   return { runId: 'screen', compiledRunId: 'screen', status: 'succeeded', output: { frames }, receipt: {} };
 };

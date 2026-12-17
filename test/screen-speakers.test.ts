@@ -123,7 +123,7 @@ test('only unnamed separated voices that said enough are read, never you, comput
   expect(moments.map((moment) => moment.atSeconds)).toEqual(moments.map((moment) => moment.atSeconds).toSorted((a, b) => a - b));
 });
 
-test('one request carries at most 32 frames, four each for the most talkative voices', () => {
+test('one request carries at most 24 frames, four each for the most talkative voices', () => {
   const voices = Array.from({ length: 10 }, (_, index) => `REMOTE_SPEAKER_${String(index).padStart(2, '0')}`);
   // The last voice says least.
   const transcript = turns(voices, 6).filter((segment) => segment.speaker !== voices[9] || segment.start < 1_000);
@@ -133,13 +133,13 @@ test('one request carries at most 32 frames, four each for the most talkative vo
   const per = new Map<string, number>();
   for (const moment of moments) per.set(moment.speakerId, (per.get(moment.speakerId) ?? 0) + 1);
   expect([...per.values()].every((count) => count === 4)).toBe(true);
-  expect(per.size).toBe(8);
+  expect(per.size).toBe(6);
   expect(per.has(voices[9]!)).toBe(false);
 });
 
 const frame = (id: string, speakerId: string) => ({ id, moment: { speakerId } });
 const reading = (id: string, speaking: string | null, extra: Partial<ScreenReading> = {}): ScreenReading =>
-  ({ id, callVisible: true, speaking, participants: [], confidence: 0.9, ...extra });
+  ({ id, callVisible: true, speaking, participants: [], confidence: 'high', ...extra });
 /** Frames f1…fn of one voice, read as these names. */
 function readAs(speakerId: string, names: Array<string | null | Partial<ScreenReading>>, prefix = speakerId) {
   const frames = names.map((_, index) => frame(`${prefix}-${index}`, speakerId));
@@ -166,7 +166,7 @@ test('a name needs two agreeing frames that are two thirds of the frames that sh
 
 test('frames with no call, nobody speaking, you, a notetaker or an unsure reading are set aside, not counted against', () => {
   const [voice] = vote(readAs('REMOTE_SPEAKER_00', [
-    { callVisible: false }, null, 'Alex Example', 'You', "Dana's Fireflies Notetaker", { confidence: 0.3 }, 'Dana', 'Dana',
+    { callVisible: false }, null, 'Alex Example', 'You', "Dana's Fireflies Notetaker", { confidence: 'low' }, 'Dana', 'Dana',
   ]));
   expect(voice).toMatchObject({ name: 'Dana', read: 2, setAside: { noCall: 1, nobody: 1, you: 2, bot: 1, unsure: 1 } });
   // You, however the screen writes you: your first name alone is you too.
@@ -242,27 +242,28 @@ test('suggestions go only on unnamed separated voices: never you, computer audio
 
 test("Humain's readings must be in the shape asked for, for frames it was sent", () => {
   const sent = new Set(['f01', 'f02']);
-  const good = [reading('f01', 'Dana', { participants: ['Dana', 'Priya'] }), reading('f02', null, { callVisible: false, confidence: 0.2 })];
+  const good = [reading('f01', 'Dana', { participants: ['Dana', 'Priya'] }), reading('f02', null, { callVisible: false, confidence: 'low' })];
   expect(parseScreenReadings({ frames: good }, sent)).toEqual(good);
   expect(parseScreenReadings(good, sent)).toEqual(good);
   expect(() => parseScreenReadings({ readings: good }, sent)).toThrow('has no frames');
   for (const bad of [
     [reading('f03', 'Dana')],
     [reading('f01', 'Dana'), reading('f01', 'Dana')],
-    [{ ...reading('f01', 'Dana'), confidence: 2 }],
-    [{ id: 'f01', callVisible: true, speaker: 'Dana', participants: [], confidence: 0.9 }],
+    [{ ...reading('f01', 'Dana'), confidence: 0.9 }],
+    [{ id: 'f01', callVisible: true, speaker: 'Dana', participants: [], confidence: 'high' }],
     [{ ...reading('f01', 'Dana'), participants: 'Dana' }],
   ]) expect(() => parseScreenReadings({ frames: bad }, sent)).toThrow('is invalid');
 });
 
 const ROUTE = { backend: 'claude-code' as const, model: 'sonnet', effort: 'low' as const };
 
-test('the request Humain is sent: frames, you, the invite\'s people and the route, every field in one place', () => {
+test('the request Humain is sent: frames, you, the invite\'s people and the backend alone, every field in one place', () => {
   const moment: ScreenMoment = { speakerId: 'REMOTE_SPEAKER_00', atSeconds: 123.456, movie: { file: '/videos/call.mov', atSeconds: 107.456 }, stretchSeconds: 20 };
   const frames: ScreenFrame[] = [{ id: 'f01', path: '/tmp/seashell-screen-x/f01.jpg', moment }];
   expect(screenSpeakersRequest({ meetingId: 'kickoff', route: ROUTE, frames, owner: 'Alex Example', candidates: ['Dana Whitfield'], idempotencyKey: 'k' }))
     .toEqual({
-      action: 'screen-speakers', meetingId: 'kickoff', effort: 'low', backend: 'claude-code', model: 'sonnet',
+      // Not the notes' model or effort: Humain reads frames on the backend's cheapest vision model.
+      action: 'screen-speakers', meetingId: 'kickoff', backend: 'claude-code',
       frames: [{ id: 'f01', path: '/tmp/seashell-screen-x/f01.jpg', atSeconds: 123.5 }],
       owner: { name: 'Alex Example' }, candidates: ['Dana Whitfield'], idempotencyKey: 'k',
     });
@@ -329,7 +330,7 @@ function fakes(names: Record<string, Array<string | null>> = { REMOTE_SPEAKER_00
       const said = names[speaker] ?? [null];
       const index = seen.get(speaker) ?? 0;
       seen.set(speaker, index + 1);
-      return { id: sent.id, callVisible: true, speaking: said[index % said.length] ?? null, participants: ['Dana Whitfield', 'Priya Raman', 'Alex Example'], confidence: 0.9 };
+      return { id: sent.id, callVisible: true, speaking: said[index % said.length] ?? null, participants: ['Dana Whitfield', 'Priya Raman', 'Alex Example'], confidence: 'high' };
     });
     return { runId: 'screen', compiledRunId: 'screen', status: 'succeeded', output: { frames }, receipt: {} };
   };
@@ -354,10 +355,10 @@ test('names from the screen go on as suggestions, and the notes, their evidence 
   const [call] = fake.calls;
   expect(call!.files.every(Boolean)).toBe(true);
   expect(call!.storeDir).toBe(join(directory, '.humain'));
-  expect(call!.request).toMatchObject({ action: 'screen-speakers', meetingId: 'kickoff', backend: 'claude-code', model: 'sonnet', effort: 'low',
+  expect(call!.request).toMatchObject({ action: 'screen-speakers', meetingId: 'kickoff', backend: 'claude-code',
     owner: { name: 'Alex Example' }, candidates: ['Dana Whitfield', 'Priya Raman'] });
   expect(call!.request.frames).toHaveLength(8);
-  expect(Object.keys(call!.request).sort()).toEqual(['action', 'backend', 'candidates', 'effort', 'frames', 'idempotencyKey', 'meetingId', 'model', 'owner']);
+  expect(Object.keys(call!.request).sort()).toEqual(['action', 'backend', 'candidates', 'frames', 'idempotencyKey', 'meetingId', 'owner']);
   // The frames are gone.
   expect(existsSync(fake.scratch())).toBe(false);
 
@@ -465,12 +466,15 @@ test('a dry run says what it would suggest and changes nothing; with no AI it on
   expect(renderScreenNames([listed], { dryRun: true, noAi: true })).toContain('Nothing was taken or sent.');
 });
 
-test('an engine that cannot read the screen, a meeting with no video, or no AI chosen takes no frame', async () => {
+test('an engine or a meeting AI that cannot read the screen, a meeting with no video, or no AI chosen takes no frame', async () => {
   const { directory } = savedCall();
   const fake = fakes();
   expect(await run({ engine: async () => new Set(['observe', 'reconcile', 'chat']) }, fake))
     .toMatchObject({ skipped: 'this AI engine cannot read names from the screen yet' });
   expect(await run({ config: {} }, fake)).toMatchObject({ skipped: 'no AI chosen for notes' });
+  // A meeting AI that cannot take a picture is not asked to read one.
+  const openrouter = { meeting: { routes: { reconciliation: { backend: 'openrouter' as const, model: 'some/model' } } } };
+  expect(await run({ config: openrouter }, fake)).toMatchObject({ skipped: 'openrouter cannot read the screen; Claude Code or Codex can' });
   rmSync(join(directory, 'video.json'));
   expect(await run({}, fake)).toMatchObject({ skipped: 'no video' });
   expect(fake.taken()).toBe(0);

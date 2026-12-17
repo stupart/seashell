@@ -1,12 +1,13 @@
 import { spawn, spawnSync } from 'child_process';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { attendeeDisplayName, isEmailAddress } from './attendee-names.ts';
 import { readBackgroundMeetingState } from './background-meeting-status.ts';
 import { resolveMeetingRoute, speakerNamesFromScreen, type SeashellConfig } from './config.ts';
 import { heavyWork, type HeavyWorkGate } from './heavy-work.ts';
-import { humainRouteRequest, runHumainMeeting, type HumainMeetingRoute, type MeetingEngineCheck } from './humain-client.ts';
+import { runHumainMeeting, type HumainMeetingRoute, type MeetingEngineCheck } from './humain-client.ts';
 import { inferenceCommand } from './inference-priority.ts';
 import { loadMeetingArtifact, meetingIsPrivateAt, type MeetingArtifact, type MeetingAttendee } from './meeting-artifact.ts';
 import { engineCheck, retryableRun, runSafeId, stableKey } from './meeting-enrichment.ts';
@@ -50,22 +51,25 @@ export const SOLO_STRETCH_SECONDS = 5;
 export const RING_SETTLE_SECONDS = 2;
 /** A voice's moments are at least this far apart, so two frames are two readings, not one twice. */
 export const MOMENT_SPACING_SECONDS = 20;
-/** Frames in one request, whatever the call: four each for its eight most talkative voices. */
-export const MAX_FRAMES = 32;
+/** Frames in one request, whatever the call: four each for its six most talkative voices, three of Humain's calls. */
+export const MAX_FRAMES = 24;
 /** Frames are no wider than this: a tile's name still reads, and a frame stays small. */
 export const FRAME_MAX_WIDTH = 1_600;
 /** A name is suggested only when this many frames agree on it... */
 export const MIN_AGREEING_FRAMES = 2;
 /** ...and they are at least two thirds of the voice's frames that still count (voteScreenNames). */
 export const AGREEING_SHARE = { numerator: 2, denominator: 3 } as const;
-/** A reading the AI is less sure of than this is set aside. */
-export const MIN_READING_CONFIDENCE = 0.5;
+/** How sure the AI is of a reading, as Humain's contract says it; a 'low' reading is set aside. */
+export const READING_CONFIDENCE = ['high', 'medium', 'low'] as const;
+export type ReadingConfidence = typeof READING_CONFIDENCE[number];
 /** Lines a breath apart are one stretch of talking. */
 const JOIN_GAP_SECONDS = 1;
 /** A moment stays this far inside its movie's end. */
 const MOVIE_END_MARGIN_SECONDS = 0.5;
-/** A little longer than Humain itself waits for a model reading up to 32 frames. */
-const SCREEN_TIMEOUT_MS = 8 * 60_000;
+/** A little longer than Humain itself waits: up to three calls of eight frames, 180 s each. */
+const SCREEN_TIMEOUT_MS = 10 * 60_000;
+/** The meeting AIs that can read a picture through Humain; the others are not asked. */
+export const SCREEN_BACKENDS: readonly string[] = ['claude-code', 'codex'];
 
 /**
  * Names that are a notetaker or a bot, never a person: such a tile can be lit
@@ -286,7 +290,7 @@ export interface ScreenReading {
   speaking: string | null;
   /** Every name on the call's tiles. */
   participants: string[];
-  confidence: number;
+  confidence: ReadingConfidence;
 }
 
 /**
@@ -303,10 +307,13 @@ export function screenSpeakersRequest(input: {
   candidates: readonly string[];
   idempotencyKey: string;
 }) {
+  // The route's backend only: Humain reads frames on that backend's cheapest vision model, and the notes' own
+  // model, effort and token caps do not fit reading a picture (Humain refuses maxOutputTokens here).
   return {
     action: 'screen-speakers' as const,
     meetingId: input.meetingId,
-    ...humainRouteRequest(input.route),
+    backend: input.route.backend,
+    ...(input.route.maxCostMicrousd === undefined ? {} : { maxCostMicrousd: input.route.maxCostMicrousd }),
     frames: input.frames.map((frame) => ({ id: frame.id, path: frame.path, atSeconds: rounded(frame.moment.atSeconds, 1) })),
     ...(input.owner ? { owner: { name: input.owner } } : {}),
     candidates: [...input.candidates],
@@ -331,12 +338,13 @@ export function parseScreenReadings(output: unknown, sent: ReadonlySet<string>):
     const { id, callVisible, speaking, participants, confidence } = reading;
     if (typeof id !== 'string' || !sent.has(id) || seen.has(id) || typeof callVisible !== 'boolean' ||
         (speaking !== null && typeof speaking !== 'string') || !Array.isArray(participants) ||
-        participants.some((name) => typeof name !== 'string') || typeof confidence !== 'number' ||
-        !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+        participants.some((name) => typeof name !== 'string') ||
+        !(READING_CONFIDENCE as readonly unknown[]).includes(confidence)) {
       throw new Error(`Humain screen-speakers frame ${index} is invalid`);
     }
     seen.add(id);
-    return { id, callVisible, speaking: speaking as string | null, participants: [...participants] as string[], confidence };
+    return { id, callVisible, speaking: speaking as string | null, participants: [...participants] as string[],
+      confidence: confidence as ReadingConfidence };
   });
 }
 
@@ -412,7 +420,7 @@ export function voteScreenNames(
       else if (!shown) setAside.nobody += 1;
       else if (nameKey(shown) === 'you' || owner.some((name) => namesAgree(name, shown))) setAside.you += 1;
       else if (botName(shown)) setAside.bot += 1;
-      else if (reading.confidence < MIN_READING_CONFIDENCE) setAside.unsure += 1;
+      else if (reading.confidence === 'low') setAside.unsure += 1;
       else {
         const name = canonical(shown, reading.participants);
         const count = counts.get(nameKey(name)) ?? { name, frames: 0 };
@@ -592,6 +600,7 @@ export async function nameSpeakersFromScreen(libraryDir: string, transcriptId: s
   if (!video) return skip('no video');
   const route = screenRoute(options.config);
   if (!route && !options.noAi) return skip('no AI chosen for notes');
+  if (route && !options.noAi && !SCREEN_BACKENDS.includes(route.backend)) return skip(`${route.backend} cannot read the screen; Claude Code or Codex can`);
 
   const spoke = unnamedVoices(record).filter((voice) => voice.seconds >= SCREEN_VOICE_SECONDS);
   const moments = pickScreenMoments(record, video);
@@ -630,8 +639,10 @@ export async function nameSpeakersFromScreen(libraryDir: string, transcriptId: s
     result.frames = listed(frames);
     // Taking frames can wait out a call: a meeting made private meanwhile is not sent.
     if (meetingIsPrivateAt(directory)) return skip('AI is off for this meeting');
+    // Each frame's bytes are in the key: Humain hashes them again on a replay, so the same key means the same frames.
     const idempotencyKey = stableKey([record.id, 'screen-speakers',
-      frames.map((frame) => [frame.id, frame.moment.atSeconds, basename(frame.moment.movie.file), frame.moment.movie.atSeconds]),
+      frames.map((frame) => [frame.id, frame.moment.atSeconds, basename(frame.moment.movie.file), frame.moment.movie.atSeconds,
+        createHash('sha256').update(readFileSync(frame.path)).digest('hex')]),
       route, people.owner[0] ?? null, people.candidates]);
     const storeDir = join(directory, '.humain');
     const { runId, idempotencyKey: attemptKey } = retryableRun(storeDir,
