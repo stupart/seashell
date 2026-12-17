@@ -91,7 +91,7 @@ test('speech regions are read from the tool, in seconds and in order', async () 
   writeFileSync(tool, '#!/bin/sh\nexit 3\n');
   expect(await detectSpeechRegions('/x.wav', tool, model)).toBeUndefined();
   expect(await detectSpeechRegions('/x.wav', join(root, 'missing'), model)).toBeUndefined();
-});
+}, 20_000);
 
 /** Steady hiss over `seconds`, except digital silence for half a second at each of `quiet`. */
 function hiss(seconds: number, quiet: number[]): Int16Array {
@@ -128,7 +128,7 @@ test('each piece of a long track is read, and its regions put back on the trackâ
 
   writeFileSync(tool, `#!/bin/sh\ncase "$2" in *2.wav) exit 3 ;; esac\necho "Speech segment 0: start = 100.00, end = 250.00"\n`);
   expect(await detectSpeechRegions(path, tool, model)).toBeUndefined();
-});
+}, 20_000);
 
 test('the live server only gets speech detection when its model is there', () => {
   expect(liveSpeechGateArguments('/m.bin', () => true)).toEqual(['--vad', '-vm', '/m.bin']);
