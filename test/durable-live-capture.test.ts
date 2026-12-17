@@ -8,7 +8,7 @@ import { readCaptureHealth } from '../src/capture-health.ts';
 import { saveFinalizedCapture } from '../src/capture-finalizer.ts';
 import { createTranscriptRecord } from '../src/transcript-record.ts';
 import { listTranscriptRecords } from '../src/transcript-library.ts';
-import { readVerifiedCaptureChunk } from '../src/capture-session.ts';
+import { readVerifiedCaptureChunk, type CaptureChunk } from '../src/capture-session.ts';
 import { startMicrophoneCapture, type StartMicrophoneOptions } from '../src/live-microphone.ts';
 import {
   pcmS16leToWav,
@@ -579,21 +579,37 @@ test('a pause keeps both helpers running and keeps nothing they hear; resume car
   roots.push(root);
   const launches = join(root, 'launches');
   writeFileSync(launches, '');
-  // Both helpers stream 100 ms of sound every 100 ms, and note each launch.
+  // Both helpers send sound in step with the clock, as the real ones keep theirs, 20 ms at a time, and note each
+  // launch. Each counts from where its reader's clock starts, the microphone from its launch and computer audio
+  // from the first buffer it announces, so a sample's place in the saved timeline is when it was heard.
+  const inStep = (value: number) => `let sent = 0;
+setInterval(() => {
+  const due = Math.floor((Date.now() - origin) * 16);
+  if (due > sent) process.stdout.write(Buffer.alloc((due - sent) * 2, ${value}));
+  sent = Math.max(sent, due);
+}, 20);`;
   const mic = join(root, 'mic.ts');
   writeFileSync(mic, `import { appendFileSync } from 'fs'; appendFileSync(${JSON.stringify(launches)}, 'm');
-setInterval(() => process.stdout.write(Buffer.alloc(3200, 7)), 100);`);
+const origin = Number(process.argv[2]);
+${inStep(7)}`);
   const computer = join(root, 'computer.ts');
   writeFileSync(computer, `import { appendFileSync } from 'fs'; appendFileSync(${JSON.stringify(launches)}, 's');
-process.stderr.write(JSON.stringify({ type: 'first-buffer', capturedAtUnixMs: Date.now(), bufferStartUnixMs: Date.now() }) + '\\n');
-setInterval(() => process.stdout.write(Buffer.alloc(3200, 9)), 100);`);
+const origin = Date.now();
+process.stderr.write(JSON.stringify({ type: 'first-buffer', capturedAtUnixMs: origin, bufferStartUnixMs: origin }) + '\\n');
+${inStep(9)}`);
   const startedAt = Date.now();
+  let micLaunchedAt = 0;
   const capture = startDurableLiveCapture({
     libraryDir: root, sessionId: 'held-open', startedAt: new Date(startedAt), chunkMilliseconds: 200,
-    microphoneStarter: (options) => startMicrophoneCapture({ ...options, command: process.execPath, commandArgs: [mic], minimumChunkMilliseconds: 20 }),
+    microphoneStarter: (options) => startMicrophoneCapture({ ...options, command: process.execPath,
+      commandArgs: [mic, String(micLaunchedAt = Date.now())], minimumChunkMilliseconds: 20 }),
     systemAudioStarter: (options) => startSystemAudioCapture({ ...options, helperPath: process.execPath, helperArgs: [computer], minimumChunkMilliseconds: 20 }),
   });
   const chunks = (track: string) => capture.store.manifest.chunks.filter((chunk) => chunk.trackId === track);
+  // When a saved moment was heard, in ms from the start: the microphone's reader starts its clock a moment after the launch.
+  const heard = (chunk: CaptureChunk, ms: number) => ms - (chunk.trackId === 'microphone' ? chunk.clock!.originUnixMs - micLaunchedAt : 0);
+  // This process does nothing else meanwhile: what the helpers send waits in the pipe, as on a busy Mac.
+  const busy = (ms: number) => { const until = Date.now() + ms; while (Date.now() < until); };
   try {
     const deadline = Date.now() + 5_000;
     while ((chunks('microphone').length < 2 || chunks('system-audio').length < 2) && Date.now() < deadline) await Bun.sleep(20);
@@ -603,13 +619,17 @@ setInterval(() => process.stdout.write(Buffer.alloc(3200, 9)), 100);`);
     await Bun.sleep(0);
     expect(capture.store.manifest.status).toBe('paused');
     const kept = capture.store.manifest.chunks.length;
-    await Bun.sleep(700);
+    await Bun.sleep(600);
     await capture.store.drainCommits();
     // Nothing heard while paused is kept.
     expect(capture.store.manifest.chunks.length).toBe(kept);
+    // The pause's last 300 ms and the first 100 ms after it reach the readers together, once the resume is done.
+    busy(300);
+    const resumingAt = Date.now() - startedAt;
     capture.resume!();
     const resumedAt = Date.now() - startedAt;
-    while ((chunks('microphone').at(-1)!.startMs < resumedAt - 50 || chunks('system-audio').at(-1)!.startMs < resumedAt - 50) &&
+    busy(100);
+    while ((chunks('microphone').at(-1)!.endMs < resumedAt + 400 || chunks('system-audio').at(-1)!.endMs < resumedAt + 400) &&
       Date.now() < deadline + 5_000) await Bun.sleep(20);
     expect(capture.store.manifest.status).toBe('recording');
     for (const track of ['microphone', 'system-audio']) {
@@ -617,8 +637,13 @@ setInterval(() => process.stdout.write(Buffer.alloc(3200, 9)), 100);`);
       const before = saved.filter((chunk) => chunk.startMs < pausedAt);
       const after = saved.filter((chunk) => chunk.startMs >= pausedAt);
       // Up to the pause, then from the resume: the pause is a gap at its true time.
-      expect(before.at(-1)!.endMs).toBeLessThanOrEqual(pausedAt + 150);
-      expect(after[0]!.startMs).toBeGreaterThanOrEqual(resumedAt - 150);
+      expect(heard(before.at(-1)!, before.at(-1)!.endMs)).toBeLessThanOrEqual(pausedAt + 5);
+      // Nothing heard in the pause is kept, though 300 ms of it arrived after the resume: at most the few ms the
+      // readers' estimate of the resume's place in each stream may fall short (PcmArrivals).
+      expect(heard(after[0]!, after[0]!.startMs)).toBeGreaterThanOrEqual(resumingAt - 50);
+      // Nothing heard after it is lost: the first chunk starts by the resume, to the sample, and the rest follow without a gap.
+      expect(heard(after[0]!, after[0]!.startMs)).toBeLessThanOrEqual(resumedAt + 5);
+      expect(after.slice(1).filter((chunk, index) => chunk.startMs !== after[index]!.endMs)).toEqual([]);
     }
     // The same two processes throughout: no tap, aggregate device or microphone was opened again.
     expect(readFileSync(launches, 'utf8').split('').sort().join('')).toBe('ms');
