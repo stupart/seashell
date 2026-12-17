@@ -31,3 +31,4 @@ process.env.SEASHELL_RECORDING_STATE_PATH ||= join(scratch, 'recording-state.jso
 
 // A window that reopens to give back memory notes it in a log beside the recorder's. A test's never goes there.
 process.env.SEASHELL_WINDOW_LOG ||= join(scratch, 'window.jsonl');
+process.env.SEASHELL_LAUNCH_AGENTS_DIR ||= join(scratch, 'LaunchAgents');

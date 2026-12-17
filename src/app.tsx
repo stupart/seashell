@@ -129,6 +129,7 @@ import {
   type MeetingSignalSnapshot,
 } from './meeting-automation.ts';
 import { acquireMeetingWatchLock, type MeetingWatchLock } from './watch-lock.ts';
+import { meetingLaunchAgentInstalled } from './launch-at-login.ts';
 import { anonymousSpeakerLabel, applySpeakerLabels, EvidenceSpeakerLabeler, inviteeEvidence } from './speaker-labeling.ts';
 import { buildMeetingContext } from './meeting-context.ts';
 import { afterMeetingReady, askAutomationApprovalWithDialog } from './automations.ts';
@@ -516,7 +517,9 @@ export default function App(props: {
       setWatchOwnership('disabled');
       return;
     }
-    const lock = acquireMeetingWatchLock();
+    // The background recorder, once installed, owns the lock. An update restarts it and reopens this window at once,
+    // and a window that took the lock in between kept the recorder out until it closed: no call was recorded.
+    const lock = meetingLaunchAgentInstalled() ? undefined : acquireMeetingWatchLock();
     if (!lock) {
       setWatchOwnership('external');
       if (!layout.compact) setHistoryOpen(true);
