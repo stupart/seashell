@@ -220,6 +220,8 @@ export class AutomaticMeetingWatchService {
   /** A stopped meeting whose final pass waits briefly in case the call resumes. */
   #parked?: ParkedMeeting;
   #finalizationTail: Promise<void> = Promise.resolve();
+  /** Meetings queued for, or in, their final pass: notes and names are written then, and a restart would cut them off. */
+  #finalizing = 0;
   /** Final passes waiting for every recording, and every meeting paused for resume, to end. */
   #quietWaiters: Array<() => void> = [];
   #calendarCache?: { readAtUnixMs: number; events: Awaited<ReturnType<typeof readMacCalendarEventsAsync>> };
@@ -287,9 +289,10 @@ export class AutomaticMeetingWatchService {
     return this.#controller.state.phase;
   }
 
-  /** No meeting is recording, paused for resume, awaiting consent or being confirmed, and nobody is on a call. */
+  /** No meeting is recording, paused for resume, awaiting consent, being confirmed or being finished, and nobody is on a call. */
   get idle(): boolean {
-    return !this.#active && !this.#parked && this.#controller.state.phase === 'watching' && !this.#dependencies.heavyWork.held;
+    return !this.#active && !this.#parked && this.#finalizing === 0 && this.#controller.state.phase === 'watching' &&
+      !this.#dependencies.heavyWork.held;
   }
 
   async pollOnce(): Promise<MeetingAutomationAction> {
@@ -1063,6 +1066,7 @@ export class AutomaticMeetingWatchService {
       if (!this.quiet) await this.untilQuiet();
       return this.finalize(meeting.candidate, meeting.capture);
     };
+    this.#finalizing += 1;
     this.#finalizationTail = this.#finalizationTail.then(task, task).catch((error: unknown) => {
       this.markCapture(meeting.directory, 'failed');
       this.emit({
@@ -1070,7 +1074,7 @@ export class AutomaticMeetingWatchService {
         at: this.#dependencies.now().toISOString(),
         message: `Meeting ${meeting.capture.sessionId} remains recoverable: ${errorMessage(error)}`,
       });
-    });
+    }).finally(() => { this.#finalizing -= 1; });
   }
 
   private async finalize(

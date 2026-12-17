@@ -60,6 +60,11 @@ test('the watcher restarts only between meetings, never during one', async () =>
       },
       finalizeCapture: async () => createTranscriptRecord({ transcript: [{ start: 0, end: 1, text: 'done' }], speakers: [] },
         { id: 'restart-call', now: new Date() }),
+      // Names from the screen take a few polls, as notes do: a restart meanwhile would cut the meeting off.
+      screenNames: async (_library, id) => {
+        await Bun.sleep(2_500);
+        return { id, title: 'restart-call', frames: [], voices: [], named: [], sent: false, skipped: 'no video' };
+      },
     },
   });
   expect(events).toEqual(['watch.ready', 'meeting.started', 'meeting.capture-finished', 'meeting.ready', 'watch.restarting']);
